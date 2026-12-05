@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>Cut</string>
+    <key>CFBundleExecutable</key>
+    <string>Cut</string>
+    <key>CFBundleIdentifier</key>
+    <string>local.khanh.cut</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleIconFile</key>
+    <string>Cut.icns</string>
+    <key>CFBundleName</key>
+    <string>Cut</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.3.0</string>
+    <key>CFBundleVersion</key>
+    <string>41</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>15.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSCameraUsageDescription</key>
+    <string>Cut uses your camera when you start a webcam recording.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Cut records your microphone when you enable it in the recording toolbar.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>Cut records audio from your Mac when you enable System Audio.</string>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>Video</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array><string>public.movie</string></array>
+        </dict>
+    </array>
+</dict>
+</plist>

@@ -1,0 +1,468 @@
+import AVFoundation
+import CoreGraphics
+import Foundation
+
+enum RecordingTest {
+    static func run(scratch: URL) async throws {
+        try verifyPanelPlacement()
+        try require(RecordingMode.screen.includesScreen && !RecordingMode.screen.includesWebcam
+                    && !RecordingMode.webcam.includesScreen && RecordingMode.webcam.includesWebcam
+                    && RecordingMode.screenWithWebcam.includesScreen && RecordingMode.screenWithWebcam.includesWebcam,
+                    "The combined mode must use both capture sources.")
+        for microphone in [false, true] {
+            for system in [false, true] {
+                let configuration = ScreenRecorder.configuration(width: 5120, height: 2880,
+                                                                  microphone: microphone, systemAudio: system)
+                try require(configuration.captureMicrophone == microphone && configuration.capturesAudio == system,
+                            "The screen recording switches must independently control both audio sources.")
+                try require(configuration.width == 3840 && configuration.height == 2160,
+                            "The entire display must fit the recording resolution without a change of aspect ratio.")
+            }
+        }
+
+        let screen = scratch.appendingPathComponent("recorded-screen.mp4")
+        let result = try await RecordingFiles.finish(screen)
+        let source = try await SourceVideo(url: result.url)
+        let tracks = try await source.asset.loadTracks(withMediaType: .audio)
+        try require(result.url == screen && source.size == CGSize(width: 1470, height: 956) && tracks.count == 1,
+                    "Screen recording import must retain its shape and mix both inputs into one soundtrack.")
+        let wave = scratch.appendingPathComponent("recorded-mix.wav")
+        try source.makeWave(at: wave)
+        let pcm = try Data(contentsOf: wave).dropFirst(44 + SpeechWave.bytesPerSecond / 4)
+        let signal = pcm.prefix(SpeechWave.bytesPerSecond / 4)
+        let systemSound = strength(of: 440, in: signal)
+        let microphoneSound = strength(of: 880, in: signal)
+        try require(systemSound > 0.01 && microphoneSound > 0.01,
+                    "The mixed file must contain both audio inputs: \(systemSound) and \(microphoneSound).")
+        let continuation = scratch.appendingPathComponent("screen-resumed.mp4")
+        try FileManager.default.copyItem(at: screen, to: continuation)
+        let resumed = try await RecordingFiles.finishScreen([screen, continuation], at: screen)
+        let joined = try await SourceVideo(url: resumed.url)
+        try require(abs(joined.bounds.duration - 2 * source.bounds.duration) <= 1.0 / 30
+                    && (joined.audioRange?.duration.seconds ?? 0) > 1.9
+                    && !FileManager.default.fileExists(atPath: continuation.path),
+                    "Pausing and resuming screen recording must produce one continuous movie with both portions.")
+        try await verifyScreenFraming(resumed, scratch: scratch)
+        try await verifyInsertion(scratch: scratch)
+        try await verifyDropsOnUnsplitVideo(scratch: scratch)
+        try await verifyRecordingPlayback(scratch: scratch)
+        try await verifyProjects(scratch: scratch)
+
+        let webcam = scratch.appendingPathComponent("recorded-webcam.mov")
+        let original = try await SourceVideo(url: webcam)
+        try require(original.bounds.duration >= 2.9, "The webcam test fixture must include the full recording.")
+        let formats: [(OutputSize, CGSize)] = [
+            (.landscape, CGSize(width: 1920, height: 1080)),
+            (.fullHD, CGSize(width: 1080, height: 1920)),
+            (.square, CGSize(width: 1080, height: 1080)),
+            (.portrait, CGSize(width: 1080, height: 1350)),
+        ]
+        for (size, dimensions) in formats {
+            let input = scratch.appendingPathComponent("webcam-\(size.rawValue).mov")
+            try FileManager.default.copyItem(at: webcam, to: input)
+            let result = try await RecordingFiles.finish(input, size: size)
+            let framed = try await SourceVideo(url: result.url)
+            try require(result.size == size && framed.size == dimensions
+                        && (framed.audioRange?.duration.seconds ?? 0) >= 2.9
+                        && abs(framed.bounds.duration - original.bounds.duration) <= 1.0 / 30
+                        && !FileManager.default.fileExists(atPath: input.path),
+                        "Webcam recording must keep the full video and audio for \(size.ratio).")
+        }
+        try await verifyCameraStop(at: webcam)
+
+        let day = Date(timeIntervalSinceReferenceDate: 0)
+        let first = try RecordingFiles.destination(mode: .webcam, folder: scratch, date: day)
+        try Data().write(to: first.deletingPathExtension().appendingPathExtension("mp4"))
+        let second = try RecordingFiles.destination(mode: .webcam, folder: scratch, date: day)
+        try require(first != second, "Starting a recording must avoid reusing an existing recording filename.")
+        let combined = try RecordingFiles.destination(mode: .screenWithWebcam, folder: scratch, date: day)
+        try require(combined.pathExtension == "mp4", "Combined recording must use the screen recorder's MP4 output.")
+        let folder = scratch.appendingPathComponent("Recording Folder", isDirectory: true)
+        let opened = try RecordingFiles.prepareFolder(folder)
+        let destination = try RecordingFiles.destination(mode: .screen, folder: folder, date: day)
+        try require(FileManager.default.fileExists(atPath: opened.path) &&
+                    opened.standardizedFileURL.path == destination.deletingLastPathComponent().standardizedFileURL.path,
+                    "The folder button and capture must use the same directory, even before the first recording.")
+        print("PASS  Recording window bounds, audio controls, stop handling and full-length import in all four webcam sizes")
+    }
+
+    @MainActor
+    private static func verifyDropsOnUnsplitVideo(scratch: URL) async throws {
+        let editor = EditorModel()
+        let primary = scratch.appendingPathComponent("source-tone.mp4")
+        let take = scratch.appendingPathComponent("inserted-take.mp4")
+        editor.importRecording(RecordingResult(url: primary, size: nil), at: nil)
+        try await waitForEditor(editor)
+        editor.seek(to: 1)
+        editor.importRecording(RecordingResult(url: take, size: nil), at: editor.recordingPlacement())
+        try await waitForEditor(editor)
+        guard let staged = editor.stagedRecordings.first, let timeline = editor.timeline else {
+            throw CutError.message("The staged recording is missing from the drop test.")
+        }
+        let duration = timeline.duration
+        let takeDuration = staged.source.bounds.duration
+        let clipIDs: [UUID?] = [nil, staged.id]
+        try require(timeline.clips.count == 1 && timeline.insertionPosition(near: duration - 0.05, snapDistance: 0.1) == duration,
+                    "The end of an unsplit video must be a snap target.")
+        editor.insertRecording(staged.id, at: duration + 3)
+        try require(editor.timeline?.clips.map(\.recordingID) == clipIDs
+                    && editor.timeline?.clips.last?.start == duration,
+                    "Dropping anywhere after Track 1 must append with no empty gap.")
+
+        editor.undo()
+        try require(editor.stagedRecordings.first?.id == staged.id, "Undo must put the take back on Track 2.")
+        editor.insertRecording(staged.id, at: 1.113)
+        let middle = editor.timeline?.clips ?? []
+        try require(middle.map(\.recordingID) == [nil, staged.id, nil]
+                    && abs(middle[1].start - 1.1) < 0.001
+                    && abs(middle[2].start - (1.1 + takeDuration)) < 0.001,
+                    "Dropping inside an unsplit clip must split at a frame and move the remainder after the take.")
+
+        editor.undo()
+        editor.insertRecording(staged.id, at: 0)
+        try require(editor.timeline?.clips.map(\.recordingID) == [staged.id, nil]
+                    && editor.timeline?.clips.last?.start == takeDuration,
+                    "The start of Track 1 must accept a drop.")
+
+        editor.undo()
+        guard let original = editor.timeline?.clips.first else { throw CutError.message("Undo did not restore Track 1.") }
+        editor.select(.video(original.segment))
+        editor.deleteSelection()
+        editor.insertRecording(staged.id, at: 1)
+        try require(editor.timeline?.clips.map(\.recordingID) == [staged.id] && editor.timeline?.clips.first?.start == 0,
+                    "An empty Track 1 must accept a recording as its first clip.")
+        print("PASS  Take insertion before, inside, and after an unsplit Track 1, and onto an empty track")
+    }
+
+    @MainActor
+    private static func verifyRecordingPlayback(scratch: URL) async throws {
+        let editor = EditorModel()
+        let primary = scratch.appendingPathComponent("source-tone.mp4")
+        let take = scratch.appendingPathComponent("inserted-take.mp4")
+        editor.importRecording(RecordingResult(url: primary, size: nil), at: nil)
+        try await waitForEditor(editor)
+        let cutDuration = editor.duration
+        editor.seek(to: cutDuration)
+        editor.importRecording(RecordingResult(url: take, size: nil), at: editor.recordingPlacement())
+        try await waitForEditor(editor)
+        guard let clip = editor.stagedRecordings.first else { throw CutError.message("The new take is missing.") }
+        try require(editor.isPreviewingRecording && editor.canPlay && !editor.canSplit
+                    && abs(editor.playbackEnd - clip.end) < 0.001 && editor.duration == cutDuration,
+                    "Selecting a staged take must cue it for playback without extending the edit.")
+        editor.togglePlayback()
+        try await waitForPlayback("Space must play the newly recorded clip.") {
+            editor.currentTime > clip.start + 0.15 && editor.isPlaying
+        }
+        editor.togglePlayback()
+        let pausedAt = editor.currentTime
+        try await Task.sleep(for: .milliseconds(100))
+        try require(!editor.isPlaying && abs(editor.currentTime - pausedAt) < 0.12,
+                    "Space must pause the take.")
+        editor.togglePlayback()
+        try await waitForPlayback("Space must resume from the paused position.") {
+            editor.isPlaying && editor.currentTime > pausedAt + 0.10
+        }
+        editor.seek(to: cutDuration - 0.22)
+        try require(!editor.isPreviewingRecording && editor.currentTime < cutDuration,
+                    "Seeking back must restore the main video.")
+        editor.togglePlayback()
+        try await waitForPlayback("Playback must continue into a take at the end of Track 1.") {
+            editor.isPreviewingRecording && editor.isPlaying && editor.currentTime > cutDuration + 0.10
+        }
+        editor.togglePlayback()
+        let output = scratch.appendingPathComponent("Without-take.mp4")
+        let files = await withCheckedContinuation { continuation in
+            editor.export([VideoExportJob(size: .hd, url: output, tags: [])]) {
+                continuation.resume(returning: $0)
+            }
+        }
+        try require(files == [output], editor.error ?? "Previewing the take must not prevent export.")
+        let exported = try await SourceVideo(url: output)
+        try require(abs(exported.bounds.duration - cutDuration) <= 1.0 / 30,
+                    "The preview-only take must not appear in the exported video.")
+        print("PASS  Track 2 preview, Space pause/resume, continuation at the end of Track 1, and unchanged export duration")
+    }
+
+    @MainActor
+    private static func waitForPlayback(_ failure: String, until condition: () -> Bool) async throws {
+        for _ in 0..<140 {
+            if condition() { return }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        throw CutError.message(failure)
+    }
+
+    @MainActor
+    private static func verifyScreenFraming(_ recording: RecordingResult, scratch: URL) async throws {
+        let editor = EditorModel()
+        editor.importRecording(recording, at: nil)
+        try await waitForEditor(editor)
+        let dimensions = CGSize(width: 1470, height: 956)
+        try require(editor.size == .original && editor.framing == .fit && editor.outputDimensions == dimensions
+                    && editor.outputSizes.contains(.fullHD),
+                    "A standalone screen recording must fill a preview in the original aspect ratio.")
+        let options = VideoExportJob.plan(sizes: [.original, .fullHD], name: "Screen", folder: scratch,
+                                          sourceSize: dimensions)
+        try require(options.first?.url.lastPathComponent == "Screen-1470x956.mp4",
+                    "Export filenames must show the original size.")
+        let output = scratch.appendingPathComponent("Screen-Original.mp4")
+        let outputs = await withCheckedContinuation { continuation in
+            editor.export([VideoExportJob(size: editor.size, url: output, tags: [])]) { files in
+                continuation.resume(returning: files)
+            }
+        }
+        try require(outputs == [output], editor.error ?? "Original export failed.")
+        let exported = try await SourceVideo(url: output)
+        try require(exported.size == dimensions && exported.audio != nil,
+                    "Original export must keep the captured resolution and audio.")
+        editor.size = .fullHD
+        try require(editor.outputDimensions == CGSize(width: 1080, height: 1920)
+                    && editor.outputSizes.contains(.original),
+                    "Selecting a vertical size must keep Original available.")
+        print("PASS  Screen recording preview and export use the original, non-16:9 dimensions")
+    }
+
+    @MainActor
+    private static func verifyInsertion(scratch: URL) async throws {
+        let editor = EditorModel()
+        let primary = scratch.appendingPathComponent("source-tone.mp4")
+        let take = scratch.appendingPathComponent("inserted-take.mp4")
+        editor.importRecording(RecordingResult(url: primary, size: nil), at: nil)
+        try await waitForEditor(editor)
+        try require(editor.canGenerateCaptions && !editor.isFindingCaptions && editor.captions.isEmpty,
+                    "A new recording must wait for Generate Captions when opened in an empty editor.")
+        editor.seek(to: 1)
+        editor.split()
+        let placement = editor.recordingPlacement()
+        editor.seek(to: 0)
+        editor.importRecording(RecordingResult(url: take, size: nil), at: placement)
+        try await waitForEditor(editor)
+        guard let staged = editor.stagedRecordings.first, let cut = editor.timeline?.clips.last else {
+            throw CutError.message("The completed recording must appear on Track 2.")
+        }
+        try require(editor.source?.url == primary && abs(staged.start - 1) < 0.001
+                    && editor.timeline?.clips.count == 2 && abs(editor.duration - 3) < 0.001
+                    && !editor.isFindingCaptions && editor.captions.isEmpty,
+                    "Recording must keep the project, edits, and playhead captured at Record.")
+        editor.insertRecording(staged.id, at: cut.start)
+        guard let timeline = editor.timeline else { throw CutError.message("The timeline is unavailable.") }
+        let length = staged.source.bounds.duration
+        try require(editor.stagedRecordings.isEmpty && timeline.clips.map(\.recordingID) == [nil, staged.id, nil]
+                    && abs(timeline.clips[1].start - 1) < 0.001 && abs(timeline.clips[2].start - 1 - length) < 0.001
+                    && abs(timeline.duration - 3 - length) < 0.001,
+                    "Insert must move B after the full take, and remove the take from Track 2.")
+        try require(editor.canGenerateCaptions && !editor.isFindingCaptions && editor.captions.isEmpty,
+                    "Adding a recording to Track 1 must still wait for a manual request.")
+        let originalWord = Caption(text: "sau", span: Span(start: 1.25, end: 1.5))
+        let recordedWord = Caption(text: "mới", span: Span(start: 0.25, end: 0.5), recordingID: staged.id)
+        let words = timeline.captionPositions([originalWord, recordedWord])
+        try require(abs((words[originalWord.id] ?? 0) - (1.25 + length)) < 0.001
+                    && abs((words[recordedWord.id] ?? 0) - 1.25) < 0.001,
+                    "Each caption must move with the source clip it describes.")
+        editor.undo()
+        try require(editor.stagedRecordings.map(\.id) == [staged.id] && abs(editor.duration - 3) < 0.001,
+                    "Undo must return the take to Track 2.")
+        editor.redo()
+        try require(editor.stagedRecordings.isEmpty && abs(editor.duration - 3 - length) < 0.001 && editor.canExport,
+                    "Redo must restore the insert.")
+        let output = scratch.appendingPathComponent("inserted-sequence.mp4")
+        let jobs = [VideoExportJob(size: .hd, url: output, tags: [])]
+        let files = await withCheckedContinuation { continuation in
+            editor.export(jobs) { continuation.resume(returning: $0) }
+        }
+        try require(files == [output], "The editor must export the new sequence. \(editor.error ?? "")")
+        let video = try await SourceVideo(url: output)
+        try require(abs(video.bounds.duration - 3 - length) <= 1.0 / 30 && video.audio != nil,
+                    "The MP4 must contain the full duration and audio.")
+        let generator = AVAssetImageGenerator(asset: video.asset)
+        generator.maximumSize = CGSize(width: 4, height: 4)
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        for (time, red) in [(0.5, false), (1.4, true), (2.6, false)] {
+            let (frame, _) = try await generator.image(at: CMTime(seconds: time, preferredTimescale: 600))
+            var rgba = [UInt8](repeating: 0, count: 4)
+            rgba.withUnsafeMutableBytes { bytes in
+                let context = CGContext(data: bytes.baseAddress, width: 1, height: 1, bitsPerComponent: 8,
+                                        bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
+                                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+                context?.draw(frame, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            }
+            let (r, g) = (Int(rgba[0]), Int(rgba[1]))
+            try require(red ? r > g + 30 : g > r + 30, "Exported frames must show A, the take, then B.")
+        }
+        let wave = scratch.appendingPathComponent("inserted-sequence.wav")
+        try video.makeWave(at: wave)
+        let pcm = try Data(contentsOf: wave).dropFirst(44)
+        for (time, frequency, other) in [(0.5, 440.0, 880.0), (1.4, 880.0, 440.0), (2.6, 440.0, 880.0)] {
+            let sample = pcm.dropFirst(Int(time * Double(SpeechWave.bytesPerSecond))).prefix(SpeechWave.bytesPerSecond / 5)
+            try require(strength(of: frequency, in: sample) > 0.02 && strength(of: other, in: sample) < 0.01,
+                        "Exported audio must follow A, the take, then B.")
+        }
+        print("PASS  Track 2 placement, ripple insertion, captions, undo/redo, and exported video/audio order")
+    }
+
+    @MainActor
+    private static func verifyProjects(scratch: URL) async throws {
+        let inputs = scratch.appendingPathComponent("Project Inputs", isDirectory: true)
+        try FileManager.default.createDirectory(at: inputs, withIntermediateDirectories: true)
+        let primary = inputs.appendingPathComponent("Project Example.mp4")
+        let take = inputs.appendingPathComponent("Project Take.mp4")
+        try FileManager.default.copyItem(at: scratch.appendingPathComponent("source-tone.mp4"), to: primary)
+        try FileManager.default.copyItem(at: scratch.appendingPathComponent("inserted-take.mp4"), to: take)
+
+        let store = ProjectStore(directory: scratch.appendingPathComponent("Projects", isDirectory: true))
+        let editor = EditorModel(projectStore: store)
+        editor.reloadProjects()
+        try require(editor.showsProjects && editor.projects.isEmpty, "A fresh library must open to Projects.")
+        try require(editor.newProject() && editor.source == nil && !editor.showsProjects,
+                    "New Project must open an empty editor.")
+        editor.open(primary, size: .hd, framing: .fit, autoCaptions: false)
+        try await waitForEditor(editor)
+        editor.seek(to: 1)
+        editor.split()
+        editor.importRecording(RecordingResult(url: take, size: nil), at: editor.recordingPlacement())
+        try await waitForEditor(editor)
+        guard let staged = editor.stagedRecordings.first else { throw CutError.message("Missing staged clip.") }
+        editor.insertRecording(staged.id, at: 1)
+        guard let inserted = editor.timeline?.clips.first(where: { $0.recordingID == staged.id }) else {
+            throw CutError.message("Missing inserted clip.")
+        }
+        editor.moveVideo(inserted.segment, near: 0)
+        let firstOrder = editor.timeline?.clips ?? []
+        guard let last = firstOrder.last, firstOrder.map(\.recordingID) == [staged.id, nil, nil] else {
+            throw CutError.message("Moving the take to the start must compact Track 1.")
+        }
+        editor.moveVideo(last.segment, near: firstOrder[1].start)
+        let reordered = editor.timeline?.clips ?? []
+        try require(reordered.map(\.segment) == [inserted.segment, last.segment, firstOrder[1].segment]
+                    && reordered.first?.start == 0
+                    && zip(reordered, reordered.dropFirst()).allSatisfy { abs($0.end - $1.start) < 0.000001 },
+                    "Moving a clip in either direction must leave neighboring clips adjacent.")
+        let caption = Caption(text: "sau", span: Span(start: 1.25, end: 1.5))
+        let mappedTime = editor.timeline?.captionPositions([caption])[caption.id] ?? -1
+        try require(abs(mappedTime - (inserted.source.duration + 0.25)) < 0.001,
+                    "Captions must follow the reordered source clips.")
+        editor.undo()
+        try require(editor.timeline?.clips.map(\.segment) == firstOrder.map(\.segment), "Undo reorder failed.")
+        editor.redo()
+        try require(editor.timeline?.clips.map(\.segment) == reordered.map(\.segment), "Redo reorder failed.")
+
+        let song = LibrarySong(title: "Project Music", artist: "Test", style: "Instrumental", source: nil,
+                               license: nil, url: take)
+        try await editor.addMusic(song, to: editor.projectID)
+        editor.setSelectedMusicVolume(0.31)
+        editor.setVideoFilter(.sunset)
+        editor.captionStyle = .yellow
+        editor.setTimelineZoom(2)
+        try await Task.sleep(for: .milliseconds(450))
+        let projects = try store.list()
+        guard let project = projects.first else { throw CutError.message("Autosave did not create a project.") }
+        let snapshot = try store.load(project.id)
+        try require(projects.count == 1 && project.name == "Project Example"
+                    && snapshot.settings.framing == .fit && snapshot.timelineZoom == 2
+                    && snapshot.music.first?.volume == 0.31 && store.hasThumbnail(for: project.id),
+                    "The project must autosave timeline settings, music, and a thumbnail.")
+        try FileManager.default.removeItem(at: inputs)
+
+        let reopened = EditorModel(projectStore: store)
+        reopened.reloadProjects()
+        try require(reopened.showsProjects && reopened.projects.map(\.id) == [project.id],
+                    "Relaunch must list the saved project.")
+        reopened.openProject(project.id)
+        try await waitForEditor(reopened)
+        let storedPrimary = try store.mediaURL(snapshot.primary, in: project.id)
+        try require(!reopened.showsProjects
+                    && reopened.timeline?.clips.map(\.segment) == reordered.map(\.segment)
+                    && reopened.source?.url == storedPrimary
+                    && reopened.videoFilter == .sunset && reopened.captionStyle == .yellow
+                    && reopened.musicClips.first?.music.song.title == "Project Music"
+                    && reopened.size == .hd && reopened.framing == .fit,
+                    "The project must reopen with its own copies of the videos and audio and restore the edit.")
+        let output = scratch.appendingPathComponent("Reopened-Project.mp4")
+        let files = await withCheckedContinuation { continuation in
+            reopened.export([VideoExportJob(size: .hd, url: output, tags: [])]) { continuation.resume(returning: $0) }
+        }
+        try require(files == [output], "Reopened projects must export successfully.")
+        try require(reopened.newProject() && reopened.source == nil, "Starting over must clear the editor.")
+        reopened.showProjectBrowser()
+        try require(reopened.projects.map(\.id) == [project.id], "New Project must keep the project library.")
+        print("PASS  Gapless Track 1 reorder, captions, undo/redo, saved project, independent media, reopening and export")
+    }
+
+    @MainActor
+    private static func waitForEditor(_ editor: EditorModel) async throws {
+        for _ in 0..<300 {
+            if !editor.busy {
+                try require(editor.error == nil, editor.error ?? "")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        throw CutError.message("The editor import timed out.")
+    }
+
+    private static func verifyPanelPlacement() throws {
+        let screen = CGRect(x: -1440, y: 48, width: 1440, height: 820)
+        let webcam = RecordingPanelGeometry.webcamFrame(on: screen)
+        let outside = CGPoint(x: screen.maxX + 100, y: screen.minY - 100)
+        let clamped = RecordingPanelGeometry.constrainedOrigin(outside, size: webcam.size, on: screen)
+        try require(webcam.width == webcam.height && screen.contains(webcam) && webcam.midX > screen.midX
+                    && screen.contains(CGRect(origin: clamped, size: webcam.size)) && clamped.x == screen.maxX - webcam.width,
+                    "The circular webcam must start and stay inside the selected display, including on a secondary screen.")
+        let setup = RecordingPanelGeometry.frame(size: CGSize(width: 486, height: 80), screen: screen)
+        let portrait = RecordingPanelGeometry.frame(size: CGSize(width: 188, height: 352), screen: screen,
+                                                      preservingTopLeftOf: setup)
+        try require(screen.contains(portrait) && portrait.maxY == setup.maxY && portrait.minX == setup.minX,
+                    "The webcam preview should grow downward from the visible toolbar position.")
+        let dragged = CGRect(x: -245, y: 45, width: 188, height: 84)
+        let resized = RecordingPanelGeometry.frame(size: portrait.size, screen: screen, preservingTopLeftOf: dragged)
+        try require(screen.contains(resized) && resized.minX == dragged.minX && resized.minY > screen.minY,
+                    "A moved toolbar must stay on-screen when the webcam preview opens.")
+    }
+
+    @MainActor
+    private static func verifyCameraStop(at outputURL: URL) async throws {
+        let (events, interruption) = AsyncStream<RecordingEvent>.makeStream()
+        let unexpected = CameraRecorder { interruption.yield($0) }
+        let fileOutput = AVCaptureMovieFileOutput()
+        unexpected.fileOutput(fileOutput, didFinishRecordingTo: outputURL, from: [], error: nil)
+        var observed = events.makeAsyncIterator()
+        guard case .failed = await observed.next() else {
+            throw CutError.message("An unexpected end to webcam recording must be reported.")
+        }
+        interruption.finish()
+
+        let (stopEvents, requested) = AsyncStream<RecordingEvent>.makeStream()
+        let stopped = CameraRecorder { requested.yield($0) }
+        stopped.fileOutput(fileOutput, didPauseRecordingTo: outputURL, from: [])
+        stopped.fileOutput(fileOutput, didResumeRecordingTo: outputURL, from: [])
+        stopped.stop()
+        stopped.fileOutput(fileOutput, didFinishRecordingTo: outputURL, from: [], error: nil)
+        var observedStop = stopEvents.makeAsyncIterator()
+        guard case .paused = await observedStop.next(), case .resumed = await observedStop.next(),
+              case .finished = await observedStop.next() else {
+            throw CutError.message("The webcam must report pause, resume, and a successful stop in order.")
+        }
+        requested.finish()
+    }
+
+    private static func strength(of frequency: Double, in data: Data.SubSequence) -> Double {
+        var real = 0.0
+        var imaginary = 0.0
+        let bytes = Array(data)
+        let count = bytes.count / 2
+        guard count > 0 else { return 0 }
+        for index in 0..<count {
+            let bits = UInt16(bytes[index * 2]) | UInt16(bytes[index * 2 + 1]) << 8
+            let value = Double(Int16(bitPattern: bits)) / 32768
+            let angle = 2 * Double.pi * frequency * Double(index) / Double(SpeechWave.sampleRate)
+            real += value * cos(angle)
+            imaginary += value * sin(angle)
+        }
+        return hypot(real, imaginary) / Double(count)
+    }
+
+    private static func require(_ condition: @autoclosure () -> Bool, _ message: String) throws {
+        guard condition() else { throw CutError.message(message) }
+    }
+}

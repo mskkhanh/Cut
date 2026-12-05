@@ -1,0 +1,1360 @@
+import AppKit
+import AVFoundation
+import Combine
+import UniformTypeIdentifiers
+
+@MainActor
+final class EditorModel: ObservableObject {
+    @Published private(set) var showsProjects: Bool
+    @Published private(set) var projects: [ProjectSummary] = []
+    @Published private(set) var source: SourceVideo?
+    @Published private(set) var captions: [Caption] = []
+    @Published private(set) var selectedCaptionIDs: Set<UUID> = []
+    @Published private(set) var timeline: CutTimeline?
+    @Published private(set) var status = ""
+    @Published private(set) var busy = false
+    @Published private(set) var exportProgress: Double?
+    @Published private(set) var exportedFiles: [URL] = []
+    private(set) var lastExportFolder: URL?
+    @Published private(set) var currentTime: Double = 0
+    @Published private(set) var captionSeek = 0
+    @Published private(set) var isPlaying = false
+    @Published private var previewedRecording: RecordedClip?
+    @Published private(set) var selection: TimelineSelection?
+    @Published private(set) var thumbnails: [TimelineThumbnail] = []
+    @Published private(set) var recordingThumbnails: [UUID: [TimelineThumbnail]] = [:]
+    @Published private(set) var automaticTimeline: CutTimeline?
+    @Published var inspectorTab = InspectorTab.video
+    @Published private(set) var timelineZoom = 1.0
+    @Published var hoveringDrop = false
+    @Published var error: String?
+    @Published var size: OutputSize = .fullHD { didSet { refreshProjectOptions() } }
+    @Published var framing: Framing = .fill { didSet { refreshProjectOptions() } }
+    @Published var minimumPause = 0.65 { didSet { if !settingPresetOptions { scheduleProjectSave() } } }
+    @Published private(set) var requestedPauseThreshold: Double?
+    @Published private(set) var pauseCutError: String?
+    @Published var captionStyle = SubtitleStyle.outline {
+        didSet {
+            guard !settingPresetOptions else { return }
+            if captionsApplied { refresh() }
+            scheduleProjectSave()
+        }
+    }
+    @Published private(set) var captionsApplied = false
+    @Published private(set) var captionPreparation = CaptionPreparation.idle
+    @Published private(set) var recordingCaptionPreparation = CaptionPreparation.idle
+    @Published private(set) var presets: [CutPreset] = UserDefaults.standard.data(forKey: "editingPresets")
+        .flatMap { try? JSONDecoder().decode([CutPreset].self, from: $0) } ?? []
+
+    let player = AVPlayer()
+    private var timelineItem: AVPlayerItem?
+    private var observer: Any?
+    private var endObserver: AnyCancellable?
+    private var proofreader: VietnameseProofreader?
+    private var captionTask: Task<Void, Never>?
+    private var recordingCaptionTask: Task<Void, Never>?
+    private var transcribedRecordings: Set<UUID> = []
+    private var captionJobID = UUID()
+    private var detectedSpeech: [Span]?
+    private var previewRefresh: Task<Void, Never>?
+    private var pendingExportID: UUID?
+    private var thumbnailTask: Task<Void, Never>?
+    private var recordingTasks: [UUID: Task<Void, Never>] = [:]
+    private var musicPlayback: AVAudioMix?
+    private var scrubbing = false
+    private var resumeAfterScrub = false
+    private var captionTimes: [UUID: Double] = [:]
+    private var captionAnchor: UUID?
+    private var openedLandscapeRecording = false
+    private var openedOriginalRecording = false
+    @Published private var edits = EditState()
+    @Published private var soundtrackPreview: SoundtrackPreview?
+    private var undoStack: [UndoEntry] = []
+    private var redoStack: [UndoEntry] = []
+    private var settingPresetOptions = false
+    private let projectStore: ProjectStore?
+    private var managedProject: ManagedProject?
+    private var projectMusic: [URL: ProjectMedia] = [:]
+    private var projectSaveTask: Task<Void, Never>?
+    private var projectDirty = false
+
+    private struct ManagedProject {
+        let id: UUID
+        let name: String
+        let primary: ProjectMedia
+        let sourceDirectory: URL
+    }
+
+    enum InspectorTab: CaseIterable, Hashable {
+        case video, audio, captions, filters, presets
+
+        var label: String {
+            switch self {
+            case .video: "Video"
+            case .audio: "Audio"
+            case .captions: "Captions"
+            case .filters: "Filters"
+            case .presets: "Presets"
+            }
+        }
+    }
+
+    enum CaptionPreparation {
+        case idle, finding(String), ready, unavailable(String)
+
+        var message: String? {
+            switch self {
+            case .finding(let message), .unavailable(let message): message
+            case .idle, .ready: nil
+            }
+        }
+
+        var isFinding: Bool {
+            if case .finding = self { return true }
+            return false
+        }
+    }
+
+    enum TimelineSelection: Equatable {
+        case video(VideoSegment)
+        case recording(UUID)
+        case music(UUID)
+    }
+
+    struct RecordingPlacement {
+        let project: UUID
+        let time: Double
+    }
+
+    struct RecordedClip: Identifiable {
+        var id = UUID()
+        let source: SourceVideo
+        let start: Double
+        var projectMedia: ProjectMedia?
+        var edits = VideoEdits()
+
+        var end: Double { start + source.bounds.duration }
+        var title: String { source.url.deletingPathExtension().lastPathComponent }
+    }
+
+    private struct EditState {
+        var video = VideoEdits()
+        var placements: [VideoPlacement] = []
+        var recordings: [RecordedClip] = []
+        var music: [MusicClip] = []
+        var pauseThreshold: Double?
+        var filter = VideoFilter.original
+
+        var insertedRecordingIDs: Set<UUID> { Set(placements.compactMap(\.insertedRecordingID)) }
+    }
+
+    private struct SoundtrackPreview {
+        let songID: URL
+        let audition: MusicSource?
+    }
+
+    private struct UndoEntry {
+        let edits: EditState
+        let settings: PresetSettings?
+    }
+
+    var projectID: UUID { captionJobID }
+    var exportSourceDirectory: URL? { managedProject?.sourceDirectory ?? source?.url.deletingLastPathComponent() }
+    var duration: Double { timeline?.duration ?? 0 }
+    var stagedRecordings: [RecordedClip] {
+        let inserted = edits.insertedRecordingIDs
+        return edits.recordings.filter { !inserted.contains($0.id) }
+    }
+    var timelineExtent: Double { max(duration, stagedRecordings.map(\.end).max() ?? 0) }
+    var isPreviewingRecording: Bool { previewedRecording != nil }
+    var playbackEnd: Double { previewedRecording?.end ?? duration }
+    var canPlay: Bool { !busy && (duration > 0 || !stagedRecordings.isEmpty) }
+    var outputSizes: [OutputSize] {
+        let standard = OutputSize.allCases.filter {
+            $0 != .original && ($0 != .landscape || openedLandscapeRecording || size == .landscape)
+        }
+        return openedOriginalRecording || size == .original ? [.original] + standard : standard
+    }
+    var outputDimensions: CGSize { size.dimensions(for: source?.originalOutputDimensions) }
+    var previewDimensions: CGSize { previewedRecording?.source.originalOutputDimensions ?? outputDimensions }
+    var visibleCaptions: [Caption] {
+        captions.compactMap { caption in captionTimes[caption.id].map { (caption, $0) } }
+            .sorted { $0.1 < $1.1 }.map { $0.0 }
+    }
+    var videoFilter: VideoFilter { edits.filter }
+    var musicPreviewID: URL? { soundtrackPreview?.songID }
+    var pauseCutMessage: String? {
+        if requestedPauseThreshold != nil { return "Finding pauses…" }
+        if let pauseCutError { return pauseCutError }
+        guard edits.pauseThreshold != nil, let automaticTimeline else { return nil }
+        let seconds = automaticTimeline.shortenedBy.formatted(.number.precision(.fractionLength(2))
+            .locale(Locale(identifier: "en_US")))
+        return "Removed \(seconds) s of pauses from the original."
+    }
+    var canDeleteTranscript: Bool { !busy && inspectorTab == .captions && !selectedCaptionIDs.isEmpty }
+    var canApplyCaptions: Bool { !busy && !captionsApplied && !visibleCaptions.isEmpty }
+    var canGenerateCaptions: Bool { !busy && !isFindingCaptions && (canAnalyzePrimary || !recordingsNeedingCaptions.isEmpty) }
+    var isFindingCaptions: Bool { captionPreparation.isFinding || recordingCaptionPreparation.isFinding }
+    var captionMessage: String? {
+        if recordingCaptionPreparation.isFinding { return recordingCaptionPreparation.message }
+        if captionPreparation.isFinding { return captionPreparation.message }
+        if canGenerateCaptions { return nil }
+        return recordingCaptionPreparation.message ?? captionPreparation.message
+    }
+    private var canAnalyzePrimary: Bool {
+        guard case .idle = captionPreparation else { return false }
+        return source?.audio != nil
+    }
+    private var recordingsNeedingCaptions: [RecordedClip] {
+        let insertedIDs = Set(timeline?.clips.compactMap(\.recordingID) ?? [])
+        return edits.recordings.filter {
+            insertedIDs.contains($0.id) && $0.source.audio != nil && !transcribedRecordings.contains($0.id)
+        }
+    }
+    var musicClips: [MusicClip] { edits.music.filter { $0.visible(in: duration) != nil } }
+    var selectedMusicClip: MusicClip? {
+        guard case .music(let id) = selection else { return nil }
+        return musicClips.first { $0.id == id }
+    }
+    var canExport: Bool { !busy && duration > 0 && requestedPauseThreshold == nil }
+    var canSplit: Bool { !busy && !isPreviewingRecording && timeline?.splitPoint(at: currentTime) != nil }
+    var canDelete: Bool { !busy && selection != nil }
+    var canUndo: Bool { !busy && !undoStack.isEmpty }
+    var canRedo: Bool { !busy && !redoStack.isEmpty }
+
+    init(projectStore: ProjectStore? = nil) {
+        self.projectStore = projectStore
+        showsProjects = projectStore != nil
+        player.appliesMediaSelectionCriteriaAutomatically = false
+        observer = player.addPeriodicTimeObserver(
+            forInterval: CMTime(value: 1, timescale: 30), queue: .main
+        ) { [weak self] time in
+            MainActor.assumeIsolated {
+                guard let self, !self.scrubbing, time.seconds.isFinite else { return }
+                if let clip = self.previewedRecording {
+                    self.currentTime = min(clip.end, max(clip.start, clip.start + time.seconds - clip.source.bounds.start))
+                } else {
+                    self.currentTime = max(0, time.seconds)
+                }
+            }
+        }
+        endObserver = NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] note in
+                MainActor.assumeIsolated {
+                    guard let self, let item = note.object as? AVPlayerItem, item === self.player.currentItem else { return }
+                    self.playbackEnded()
+                }
+            }
+    }
+
+    deinit {
+        projectSaveTask?.cancel()
+        captionTask?.cancel()
+        recordingCaptionTask?.cancel()
+        recordingTasks.values.forEach { $0.cancel() }
+        if let observer { player.removeTimeObserver(observer) }
+    }
+
+    func choose() {
+        guard !busy else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.movie]
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Open Video"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        open(url)
+    }
+
+    func open(_ url: URL, size: OutputSize? = nil, framing: Framing? = nil, autoCaptions: Bool = true) {
+        guard !busy, flushProject(force: !showsProjects), let resources = Bundle.main.resourceURL else { return }
+        busy = true
+        error = nil
+        status = "Opening video…"
+        Task { [self] in
+            do {
+                let (video, project) = try await prepareProjectVideo(url)
+                guard flushProject() else {
+                    busy = false
+                    status = ""
+                    return
+                }
+                resetProjectEditor()
+                managedProject = project
+                source = video
+                settingPresetOptions = true
+                let requestedSize = size ?? (RecordingFiles.isScreenRecording(url) ? .original : nil)
+                openedLandscapeRecording = requestedSize == .landscape
+                openedOriginalRecording = requestedSize == .original
+                if let requestedSize {
+                    self.size = requestedSize
+                } else if self.size == .original {
+                    self.size = .fullHD
+                }
+                if let framing { self.framing = framing }
+                settingPresetOptions = false
+                inspectorTab = .captions
+                refresh(resetPosition: true)
+                showsProjects = false
+                projectDirty = project != nil
+                flushProject()
+                preparePrimaryThumbnails(video)
+                captionPreparation = autoCaptions ? .finding("Preparing captions…") : .idle
+                status = ""
+                busy = false
+                if autoCaptions { findCaptions(for: video, resources: resources, job: captionJobID) }
+            } catch {
+                self.error = error.localizedDescription
+                status = ""
+                busy = false
+                applyRequestedPauseCut()
+            }
+        }
+    }
+
+    func recordingPlacement() -> RecordingPlacement {
+        pause()
+        return RecordingPlacement(project: projectID, time: currentTime)
+    }
+
+    func importRecording(_ recording: RecordingResult, at placement: RecordingPlacement?) {
+        guard !busy else { return }
+        guard source != nil else {
+            open(recording.url, size: recording.size ?? .original, framing: recording.size == nil ? .fit : .fill,
+                 autoCaptions: false)
+            return
+        }
+        let position = placement?.project == projectID ? placement?.time ?? currentTime : currentTime
+        let job = projectID
+        busy = true
+        status = "Adding recording…"
+        Task { [self] in
+            defer {
+                busy = false
+                applyRequestedPauseCut()
+            }
+            do {
+                let input = try await SourceVideo(url: recording.url)
+                var video = input
+                var media: ProjectMedia?
+                if let projectStore, let managedProject {
+                    let imported = try await projectStore.importMedia(recording.url, into: managedProject.id)
+                    video = try await SourceVideo(url: projectStore.mediaURL(imported, in: managedProject.id))
+                    media = imported
+                }
+                let clip = RecordedClip(source: video, start: min(timelineExtent, max(0, position)), projectMedia: media)
+                var next = edits
+                next.recordings.append(clip)
+                guard commit(next) else { status = ""; return }
+                select(.recording(clip.id))
+                prepareRecordingThumbnails(clip, project: job)
+            } catch {
+                self.error = error.localizedDescription
+                status = ""
+            }
+        }
+    }
+
+    private func prepareRecordingThumbnails(_ clip: RecordedClip, project: UUID) {
+        recordingTasks[clip.id] = Task(priority: .utility) { [weak self] in
+            let thumbnails = await clip.source.makeThumbnails()
+            guard !Task.isCancelled, self?.projectID == project else { return }
+            self?.recordingThumbnails[clip.id] = thumbnails
+            self?.recordingTasks[clip.id] = nil
+        }
+    }
+
+    func recordedClip(_ id: UUID) -> RecordedClip? {
+        edits.recordings.first { $0.id == id }
+    }
+
+    func insertRecording(_ id: UUID, at position: Double) {
+        guard !busy, position.isFinite, let timeline,
+              stagedRecordings.contains(where: { $0.id == id }) else { return }
+        var next = edits
+        next.placements.append(.insert(id, at: timeline.insertionPoint(at: position)))
+        guard commit(next), let inserted = self.timeline?.clips.first(where: { $0.recordingID == id }) else { return }
+        select(.video(inserted.segment))
+        seek(to: inserted.start)
+        captionSeek &+= 1
+    }
+
+    func moveVideo(_ segment: VideoSegment, near position: Double) {
+        guard !busy, let timeline, let target = timeline.movePosition(for: segment, near: position) else { return }
+        var next = edits
+        next.placements.append(.move(segment, to: timeline.insertionPoint(at: target)))
+        guard commit(next), let moved = self.timeline?.clips.first(where: { $0.segment == segment }) else { return }
+        select(.video(moved.segment))
+        seek(to: moved.start)
+        captionSeek &+= 1
+    }
+
+    func generateCaptions() {
+        guard canGenerateCaptions, let resources = Bundle.main.resourceURL else { return }
+        let clips = recordingsNeedingCaptions
+        if canAnalyzePrimary, let source { startPrimaryCaptions(for: source, resources: resources) }
+        guard !clips.isEmpty else { return }
+        let primaryTask = captionTask
+        let project = captionJobID
+        recordingCaptionPreparation = .finding("Preparing captions…")
+        recordingCaptionTask = Task(priority: .utility) { [weak self] in
+            await primaryTask?.value
+            guard !Task.isCancelled, self?.projectID == project else { return }
+            var failed = false
+            for clip in clips {
+                do {
+                    let result = try await Analyzer.run(clip.source, resources: resources) { [weak self] message in
+                        await self?.reportRecordingCaptionPreparation(message, project: project)
+                    }
+                    guard !Task.isCancelled, let self, projectID == project else { return }
+                    transcribedRecordings.insert(clip.id)
+                    if proofreader == nil { proofreader = result.proofreader }
+                    captions += result.captions.map { word in
+                        var caption = word
+                        caption.recordingID = clip.id
+                        return caption
+                    }
+                } catch {
+                    guard !Task.isCancelled, self?.projectID == project else { return }
+                    failed = true
+                }
+            }
+            guard !Task.isCancelled, let self, projectID == project else { return }
+            recordingCaptionTask = nil
+            recordingCaptionPreparation = failed ? .unavailable("Could not generate captions for all clips.") : .ready
+            updateTranscription()
+            if captionsApplied { refresh() }
+            scheduleProjectSave()
+        }
+    }
+
+    private func reportRecordingCaptionPreparation(_ message: String, project: UUID) {
+        guard project == projectID else { return }
+        recordingCaptionPreparation = .finding(message)
+    }
+
+    private func startPrimaryCaptions(for source: SourceVideo, resources: URL) {
+        captionPreparation = .finding("Preparing captions…")
+        findCaptions(for: source, resources: resources, job: captionJobID)
+    }
+
+    private func findCaptions(for video: SourceVideo, resources: URL, job: UUID) {
+        captionTask = Task(priority: .utility) { [weak self] in
+            do {
+                let result = try await Analyzer.run(video, resources: resources, speechReady: { [weak self] speech in
+                    await self?.receiveSpeech(speech, job: job)
+                }) { [weak self] message in
+                    await self?.reportCaptionPreparation(message, job: job)
+                }
+                guard !Task.isCancelled, let self, captionJobID == job else { return }
+                captionTask = nil
+                proofreader = result.proofreader
+                captions = result.captions + captions.filter { $0.recordingID != nil }
+                updateTranscription()
+                if captionsApplied { refresh() }
+                captionPreparation =
+                    result.speech.isEmpty ? .unavailable("No speech detected.")
+                    : result.captions.isEmpty ? .unavailable("No captions were generated.") : .ready
+                scheduleProjectSave()
+            } catch {
+                guard !Task.isCancelled, let self, captionJobID == job else { return }
+                captionTask = nil
+                captionPreparation = .unavailable("Could not generate captions. \(error.localizedDescription)")
+                if requestedPauseThreshold != nil {
+                    requestedPauseThreshold = nil
+                    pauseCutError = "Could not detect pauses."
+                }
+            }
+        }
+    }
+
+    private func reportCaptionPreparation(_ message: String, job: UUID) {
+        guard captionJobID == job else { return }
+        captionPreparation = .finding(message)
+    }
+
+    private func receiveSpeech(_ speech: [Span], job: UUID) {
+        guard captionJobID == job else { return }
+        detectedSpeech = speech
+        applyRequestedPauseCut()
+        scheduleProjectSave()
+    }
+
+    func cutPauses() {
+        guard !busy, duration > 0, requestedPauseThreshold == nil else { return }
+        pauseCutError = nil
+        if canAnalyzePrimary, !recordingCaptionPreparation.isFinding, let source, let resources = Bundle.main.resourceURL {
+            startPrimaryCaptions(for: source, resources: resources)
+        }
+        guard detectedSpeech != nil || captionPreparation.isFinding else {
+            pauseCutError = "Could not detect pauses."
+            return
+        }
+        requestedPauseThreshold = minimumPause
+        applyRequestedPauseCut()
+    }
+
+    private func applyRequestedPauseCut() {
+        guard detectedSpeech != nil, let threshold = requestedPauseThreshold, !busy, !scrubbing else { return }
+        requestedPauseThreshold = nil
+        guard edits.pauseThreshold != threshold else { return }
+        var next = edits
+        next.pauseThreshold = threshold
+        if !commit(next) { pauseCutError = "Could not trim pauses." }
+    }
+
+    func applyCaptions() {
+        guard canApplyCaptions else { return }
+        captionsApplied = true
+        if !refresh() { captionsApplied = false }
+        scheduleProjectSave()
+    }
+
+    func setVideoFilter(_ filter: VideoFilter) {
+        guard !busy, duration > 0, filter != edits.filter else { return }
+        var next = edits
+        next.filter = filter
+        _ = commit(next, pausingPlayback: false)
+    }
+
+    private var presetSettings: PresetSettings {
+        PresetSettings(size: size, framing: framing, captionStyle: captionStyle, captionsApplied: captionsApplied,
+                       filter: edits.filter, minimumPause: minimumPause,
+                       pauseThreshold: requestedPauseThreshold ?? edits.pauseThreshold)
+    }
+
+    func savePreset(named name: String) -> Bool {
+        let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !busy, duration > 0, !title.isEmpty else { return false }
+        guard !presets.contains(where: { $0.name.caseInsensitiveCompare(title) == .orderedSame }) else {
+            error = "A preset with this name already exists."
+            return false
+        }
+        let preset = CutPreset(name: title, settings: presetSettings, music: PresetMusic(musicClips, duration: duration))
+        let updated = [preset] + presets
+        do {
+            UserDefaults.standard.set(try JSONEncoder().encode(updated), forKey: "editingPresets")
+            presets = updated
+            return true
+        } catch {
+            self.error = "Could not save the preset. \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    func applyPreset(_ preset: CutPreset) {
+        guard !busy, !scrubbing, duration > 0, let source else { return }
+        stopMusicPreview()
+        pause()
+        busy = true
+        status = "Applying preset…"
+        Task {
+            defer {
+                status = ""
+                busy = false
+                applyRequestedPauseCut()
+            }
+            do {
+                let settings = preset.settings
+                var next = edits
+                next.pauseThreshold = detectedSpeech == nil ? nil : settings.pauseThreshold
+                let target = editedTimeline(CutTimeline(source: source.bounds, speech: detectedSpeech ?? [],
+                                                       minimumPause: next.pauseThreshold), state: next)
+                let music = try await preset.music.loadClips(duration: target.duration)
+                let previous = presetSettings
+                next.music = music
+                next.filter = settings.filter
+                setPresetOptions(settings)
+                if commit(next, previousSettings: previous) {
+                    requestedPauseThreshold = detectedSpeech == nil && captionPreparation.isFinding
+                        ? settings.pauseThreshold : nil
+                    pauseCutError = nil
+                } else {
+                    setPresetOptions(previous)
+                }
+            } catch {
+                self.error = "Could not apply the preset. \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func setPresetOptions(_ settings: PresetSettings) {
+        settingPresetOptions = true
+        defer { settingPresetOptions = false }
+        size = settings.size
+        framing = settings.framing
+        minimumPause = settings.minimumPause
+        captionStyle = settings.captionStyle
+        captionsApplied = settings.captionsApplied
+    }
+
+    @discardableResult
+    private func refresh(resetPosition: Bool = false, applying candidate: EditState? = nil) -> Bool {
+        guard let source else { return false }
+        let state = candidate ?? edits
+        let automatic = CutTimeline(source: source.bounds, speech: detectedSpeech ?? [],
+                                    minimumPause: state.pauseThreshold)
+        let updated = editedTimeline(automatic, state: state)
+        let oldTime = currentTime
+        let mapped = timeline?.clip(at: oldTime).flatMap { clip in
+            updated.outputTime(for: clip.source.start + oldTime - clip.start, recordingID: clip.recordingID)
+        }
+        do {
+            let audition = soundtrackPreview?.audition
+            let edit = updated.duration > 0
+                ? try makeEdit(source: source, timeline: updated, state: state, audition: audition) : nil
+            if candidate != nil { edits = state }
+            let wasPlaying = isPlaying
+            timelineItem = edit?.playerItem()
+            musicPlayback = edit?.audioMix
+            automaticTimeline = automatic
+            timeline = updated
+            updateTranscription()
+            if case .video(let segment) = selection, !updated.clips.contains(where: { $0.segment == segment }) { selection = nil }
+            if case .recording(let id) = selection, !stagedRecordings.contains(where: { $0.id == id }) { selection = nil }
+            if case .music(let id) = selection, !musicClips.contains(where: { $0.id == id }) { selection = nil }
+            if !resetPosition, let clip = previewedRecording, stagedRecordings.contains(where: { $0.id == clip.id }) {
+                return true
+            }
+            previewedRecording = nil
+            player.replaceCurrentItem(with: timelineItem)
+            if edit == nil {
+                currentTime = 0
+                pause()
+            } else {
+                seek(to: resetPosition ? 0 : mapped ?? oldTime)
+                if wasPlaying { player.play() }
+            }
+            return true
+        } catch {
+            self.error = error.localizedDescription
+            return false
+        }
+    }
+
+    private func editedTimeline(_ automatic: CutTimeline, state: EditState) -> CutTimeline {
+        let recordings = Dictionary(uniqueKeysWithValues: state.recordings.map { ($0.id, $0) })
+        return state.placements.reduce(automatic.applying(state.video)) { timeline, placement in
+            switch placement {
+            case .insert(let id, let point):
+                guard let clip = recordings[id] else { return timeline }
+                let recording = CutTimeline(source: clip.source.bounds, speech: [], minimumPause: nil).applying(clip.edits)
+                return timeline.inserting(recording, id: id, at: point)
+            case .move(let segment, let point):
+                return timeline.moving(segment, to: point)
+            }
+        }
+    }
+
+    private func recordingSources(_ state: EditState) -> [UUID: SourceVideo] {
+        let inserted = state.insertedRecordingIDs
+        return Dictionary(uniqueKeysWithValues: state.recordings.filter { inserted.contains($0.id) }.map { ($0.id, $0.source) })
+    }
+
+    private func makeEdit(source: SourceVideo, timeline: CutTimeline, state: EditState,
+                          audition: MusicSource? = nil) throws -> VideoEdit {
+        let music = audition.map { MusicClip.fill($0, duration: timeline.duration) } ?? state.music
+        return try VideoEdit(source: source, timeline: timeline, captions: captionsApplied ? captions : [],
+                             size: size, framing: framing, music: music,
+                             captionStyle: captionStyle, filter: state.filter, recordings: recordingSources(state))
+    }
+
+    func setSelectedMusicVolume(_ volume: Double) {
+        guard !busy, let selectedMusicClip, volume.isFinite,
+              let index = edits.music.firstIndex(where: { $0.id == selectedMusicClip.id }) else { return }
+        edits.music[index].volume = min(1, max(0, volume))
+        exportedFiles = []
+        scheduleProjectSave()
+        guard soundtrackPreview?.audition == nil,
+              let mix = musicPlayback?.mutableCopy() as? AVMutableAudioMix,
+              let trackID = mix.inputParameters.first?.trackID else { return }
+        mix.inputParameters[0] = VideoEdit.musicLevels(trackID: trackID, music: edits.music, duration: duration)
+        musicPlayback = mix
+        timelineItem?.audioMix = mix
+    }
+
+    func setTimelineZoom(_ factor: Double) {
+        timelineZoom = Self.limitedTimelineZoom(factor)
+        scheduleProjectSave()
+    }
+
+    static func limitedTimelineZoom(_ factor: Double) -> Double {
+        min(16, max(1, factor))
+    }
+
+    func seek(to time: Double) {
+        if isPreviewingRecording {
+            pause()
+            previewedRecording = nil
+            player.replaceCurrentItem(with: timelineItem)
+        }
+        seekInPreview(to: time)
+    }
+
+    func seekOnTimeline(to time: Double) {
+        if let clip = previewedRecording, (clip.start...clip.end).contains(time) {
+            seekInPreview(to: time)
+        } else if time >= duration,
+                  let clip = stagedRecordings.last(where: { ($0.start...$0.end).contains(time) }) {
+            previewRecording(clip, at: time)
+        } else {
+            seek(to: time)
+        }
+    }
+
+    private func seekInPreview(to time: Double) {
+        guard player.currentItem != nil else {
+            currentTime = 0
+            return
+        }
+        let clip = previewedRecording
+        let start = clip?.start ?? 0
+        let position = min(max(start, time), max(start, playbackEnd - 0.001))
+        currentTime = position
+        let mediaTime = position - start + (clip?.source.bounds.start ?? 0)
+        player.seek(to: CMTime(seconds: mediaTime, preferredTimescale: 60_000),
+                    toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
+    private func previewRecording(_ clip: RecordedClip, at time: Double) {
+        if previewedRecording?.id != clip.id {
+            pause()
+            let item = AVPlayerItem(asset: clip.source.asset)
+            item.forwardPlaybackEndTime = clip.source.bounds.timeRange.end
+            previewedRecording = clip
+            player.replaceCurrentItem(with: item)
+        }
+        seekInPreview(to: time)
+    }
+
+    func scrub(to time: Double) {
+        guard timelineExtent > 0 else { return }
+        if !scrubbing {
+            leaveCaptionField()
+            resumeAfterScrub = isPlaying
+            pause()
+            scrubbing = true
+        }
+        seekOnTimeline(to: time)
+    }
+
+    func finishScrubbing(at time: Double) {
+        guard scrubbing else { return }
+        seekOnTimeline(to: time)
+        scrubbing = false
+        if resumeAfterScrub && currentTime < playbackEnd - 0.05 { play() }
+        resumeAfterScrub = false
+        applyRequestedPauseCut()
+    }
+
+    private func updateTranscription() {
+        captionTimes = timeline?.captionPositions(captions) ?? [:]
+        let kept = Set(selectedCaptionIDs.filter { captionTimes[$0] != nil })
+        if kept != selectedCaptionIDs { selectedCaptionIDs = kept }
+        if let captionAnchor, captionTimes[captionAnchor] == nil { self.captionAnchor = nil }
+    }
+
+    func selectCaption(_ caption: Caption, extending: Bool) {
+        guard let time = captionTimes[caption.id] else { return }
+        leaveCaptionField()
+        selection = nil
+        let rows = extending ? visibleCaptions : []
+        if let anchor = rows.firstIndex(where: { $0.id == captionAnchor }),
+           let end = rows.firstIndex(where: { $0.id == caption.id }) {
+            selectedCaptionIDs = Set(rows[min(anchor, end)...max(anchor, end)].map(\.id))
+        } else {
+            captionAnchor = caption.id
+            selectedCaptionIDs = [caption.id]
+        }
+        pause()
+        seek(to: time)
+        captionSeek &+= 1
+    }
+
+    func deleteSelectedCaptions() {
+        guard canDeleteTranscript else { return }
+        deleteCaptions(selectedCaptionIDs)
+    }
+
+    func deleteCaptions(_ identifiers: Set<UUID>) {
+        guard !busy, let timeline else { return }
+        let rows = visibleCaptions
+        guard let last = rows.lastIndex(where: { identifiers.contains($0.id) }) else { return }
+        let affected = Set(rows.filter { identifiers.contains($0.id) }.map(\.recordingID))
+        let ranges = timeline.deletionSpans(for: identifiers, in: captions)
+        var next = edits
+        next.video.deletions.append(contentsOf: ranges)
+        for index in next.recordings.indices where affected.contains(next.recordings[index].id) {
+            let id = next.recordings[index].id
+            next.recordings[index].edits.deletions.append(contentsOf:
+                timeline.deletionSpans(for: identifiers, in: captions, recordingID: id))
+        }
+        guard commit(next) else { return }
+        if let nextCaption = rows.dropFirst(last + 1).first(where: { captionTimes[$0.id] != nil }) {
+            selectCaption(nextCaption, extending: false)
+        } else {
+            leaveCaptionField()
+            selectedCaptionIDs.removeAll()
+            captionAnchor = nil
+        }
+    }
+
+    func captionTime(_ caption: Caption) -> Double {
+        captionTimes[caption.id] ?? caption.span.start
+    }
+
+    func select(_ selection: TimelineSelection) {
+        leaveCaptionField()
+        self.selection = selection
+        selectedCaptionIDs.removeAll()
+        captionAnchor = nil
+        if case .recording(let id) = selection, let clip = stagedRecordings.first(where: { $0.id == id }) {
+            pause()
+            previewRecording(clip, at: clip.start)
+            captionSeek &+= 1
+        } else if isPreviewingRecording {
+            seek(to: currentTime)
+        }
+        if case .music = selection { inspectorTab = .audio }
+    }
+
+    private func leaveCaptionField() {
+        if let window = NSApp?.keyWindow, window.firstResponder is NSTextView {
+            window.makeFirstResponder(nil)
+        }
+    }
+
+    func split() {
+        guard !busy, !isPreviewingRecording, let target = timeline?.splitTarget(at: currentTime) else { return }
+        var next = edits
+        if let id = target.clip.recordingID {
+            guard let index = next.recordings.firstIndex(where: { $0.id == id }) else { return }
+            next.recordings[index].edits.splits.append(target.time)
+        } else {
+            next.video.splits.append(target.time)
+        }
+        guard commit(next) else { return }
+        if let clip = timeline?.clips.first(where: {
+            $0.recordingID == target.clip.recordingID && abs($0.source.start - target.time) < 0.000001
+        }) {
+            selection = .video(clip.segment)
+            seek(to: clip.start)
+        }
+    }
+
+    func deleteSelection() {
+        guard !busy, let selection else { return }
+        var next = edits
+        switch selection {
+        case .video(let segment):
+            if let id = segment.recordingID {
+                guard let index = next.recordings.firstIndex(where: { $0.id == id }) else { return }
+                next.recordings[index].edits.deletions.append(segment.source)
+            } else {
+                next.video.deletions.append(segment.source)
+            }
+        case .recording(let id):
+            guard !next.insertedRecordingIDs.contains(id) else { return }
+            next.recordings.removeAll { $0.id == id }
+        case .music(let id):
+            next.music.removeAll { $0.id == id }
+        }
+        if commit(next) { self.selection = nil }
+    }
+
+    func undo() {
+        guard canUndo, let previous = undoStack.last else { return }
+        let current = UndoEntry(edits: edits, settings: previous.settings == nil ? nil : presetSettings)
+        guard restore(previous) else { return }
+        undoStack.removeLast()
+        redoStack.append(current)
+        selection = nil
+        scheduleProjectSave()
+    }
+
+    func redo() {
+        guard canRedo, let next = redoStack.last else { return }
+        let current = UndoEntry(edits: edits, settings: next.settings == nil ? nil : presetSettings)
+        guard restore(next) else { return }
+        redoStack.removeLast()
+        undoStack.append(current)
+        selection = nil
+        scheduleProjectSave()
+    }
+
+    private func restore(_ entry: UndoEntry) -> Bool {
+        guard let settings = entry.settings else { return refresh(applying: entry.edits) }
+        let previous = presetSettings
+        var target = entry.edits
+        target.pauseThreshold = detectedSpeech == nil ? nil : settings.pauseThreshold
+        setPresetOptions(settings)
+        if refresh(applying: target) {
+            requestedPauseThreshold = detectedSpeech == nil && captionPreparation.isFinding ? settings.pauseThreshold : nil
+            pauseCutError = nil
+            return true
+        }
+        setPresetOptions(previous)
+        return false
+    }
+
+    func openMusicLibrary() {
+        inspectorTab = .audio
+    }
+
+    func pauseForMusicAudition() { pause() }
+
+    func addMusic(_ song: LibrarySong, to project: UUID) async throws {
+        guard !busy, projectID == project, duration > 0 else { return }
+        let music = try await MusicSource(song: song, preserveForEditing: true)
+        guard !busy, projectID == project, duration > 0 else { return }
+        var next = edits
+        next.music = MusicClip.fill(music, duration: duration)
+        guard let first = next.music.first, commit(next) else {
+            let reason = error ?? "Could not add the track to the timeline."
+            error = nil
+            throw CutError.message(reason)
+        }
+        select(.music(first.id))
+    }
+
+    func previewMusicMove(_ clip: MusicClip, near position: Double) -> MusicClip {
+        clip.moved(near: position, in: duration, on: edits.music) ?? clip
+    }
+
+    func moveMusic(_ id: UUID, near position: Double) {
+        guard !busy, let index = edits.music.firstIndex(where: { $0.id == id }) else { return }
+        let original = edits.music[index]
+        let clip = previewMusicMove(original, near: position)
+        guard abs(original.start - clip.start) > 0.000001 else {
+            select(.music(id))
+            return
+        }
+        var next = edits
+        next.music[index] = clip
+        if commit(next) { select(.music(id)) }
+    }
+
+    private func commit(_ next: EditState, pausingPlayback: Bool = true, previousSettings: PresetSettings? = nil) -> Bool {
+        if pausingPlayback { pause() }
+        let previous = edits
+        guard refresh(applying: next) else { return false }
+        undoStack.append(UndoEntry(edits: previous, settings: previousSettings))
+        redoStack = []
+        exportedFiles = []
+        status = ""
+        scheduleProjectSave()
+        return true
+    }
+
+    func listenToMusicInVideo(_ music: MusicSource) {
+        guard !busy, duration > 0 else { return }
+        if isPreviewingRecording { seek(to: currentTime) }
+        let songID = music.song.id
+        let placed = musicClips.filter { $0.music.song.id == songID }
+        let selected = selectedMusicClip.flatMap { $0.music.song.id == songID ? $0 : nil }
+        let clip = selected ?? placed.first(where: { $0.start <= currentTime && currentTime < $0.end }) ?? placed.first
+        let previous = soundtrackPreview
+        soundtrackPreview = SoundtrackPreview(songID: songID, audition: clip == nil ? music : nil)
+        if (clip == nil || previous?.audition != nil) && !refresh() {
+            soundtrackPreview = previous
+            return
+        }
+        if let span = clip?.visible(in: duration) {
+            let remaining = min(0.05, span.duration / 4)
+            if currentTime < span.start || currentTime >= span.end - remaining { seek(to: span.start) }
+        }
+        if !isPlaying { togglePlayback() }
+    }
+
+    func stopMusicPreview() {
+        guard let preview = soundtrackPreview else { return }
+        pause()
+        soundtrackPreview = nil
+        if preview.audition != nil { refresh() }
+    }
+
+    func togglePlayback() {
+        guard canPlay else { return }
+        if isPlaying { pause(); return }
+        if let clip = previewedRecording {
+            if currentTime >= clip.end - min(0.05, clip.source.bounds.duration / 2) {
+                seekInPreview(to: clip.start)
+            }
+        } else if currentTime >= duration - 0.05 {
+            if let clip = recordingAfterTimeline {
+                previewRecording(clip, at: clip.start)
+                captionSeek &+= 1
+            } else if duration > 0 {
+                seek(to: 0)
+            } else if let clip = stagedRecordings.last {
+                previewRecording(clip, at: clip.start)
+                captionSeek &+= 1
+            }
+        }
+        play()
+    }
+
+    private var recordingAfterTimeline: RecordedClip? {
+        stagedRecordings.last { abs($0.start - duration) < 0.05 && $0.end > duration }
+    }
+
+    private func playbackEnded() {
+        if let clip = previewedRecording {
+            currentTime = clip.end
+        } else if isPlaying, let clip = recordingAfterTimeline {
+            previewRecording(clip, at: clip.start)
+            captionSeek &+= 1
+            play()
+            return
+        }
+        isPlaying = false
+    }
+
+    private func play() {
+        guard player.currentItem != nil else { return }
+        player.play()
+        isPlaying = true
+    }
+
+    private func pause() {
+        player.pause()
+        isPlaying = false
+    }
+
+    func updateText(_ text: String, of id: UUID) {
+        guard let index = captions.firstIndex(where: { $0.id == id }), let proofreader else { return }
+        var caption = captions[index]
+        caption.text = text.precomposedStringWithCanonicalMapping
+        let checked = proofreader.review(caption, considerConfidence: false)
+        let correction = checked.text != caption.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        caption.needsReview = checked.needsReview || correction
+        caption.suggestions = checked.suggestions
+        if correction { caption.suggestions.insert(checked.text, at: 0) }
+        captions[index] = caption
+        updateTranscription()
+        schedulePreview()
+        scheduleProjectSave()
+    }
+
+    func finishEditing(_ id: UUID) {
+        guard let index = captions.firstIndex(where: { $0.id == id }), let proofreader else { return }
+        captions[index] = proofreader.review(captions[index], considerConfidence: false)
+        updateTranscription()
+        schedulePreview()
+        scheduleProjectSave()
+    }
+
+    private func schedulePreview() {
+        previewRefresh?.cancel()
+        previewRefresh = Task {
+            try? await Task.sleep(for: .milliseconds(280))
+            guard !Task.isCancelled else { return }
+            refresh()
+        }
+    }
+
+    func export(_ jobs: [VideoExportJob], onComplete: (([URL]) -> Void)? = nil) {
+        guard canExport, !jobs.isEmpty, let source, let timeline else { return }
+        let originals = Set(([source] + edits.recordings.map(\.source)).map { $0.url.standardizedFileURL.resolvingSymlinksInPath() })
+        guard jobs.allSatisfy({ !originals.contains($0.url.standardizedFileURL.resolvingSymlinksInPath()) }) else {
+            error = "Choose a different filename to keep the original video."
+            return
+        }
+        let state = edits
+        let exportCaptions = captionsApplied ? captions : []
+        let exportStyle = captionStyle
+        let exportFraming = framing
+        pause()
+        busy = true
+        exportProgress = 0
+        exportedFiles = []
+        let exportID = UUID()
+        pendingExportID = exportID
+        Task { [self] in
+            var completed: [URL] = []
+            var failures: [String] = []
+            var tagFailures: [String] = []
+            for (index, job) in jobs.enumerated() {
+                status = jobs.count == 1 ? "Exporting video…" : "Exporting \(index + 1) of \(jobs.count)…"
+                do {
+                    let edit = try VideoEdit(source: source, timeline: timeline, captions: exportCaptions,
+                                             size: job.size, framing: exportFraming, music: state.music,
+                                             captionStyle: exportStyle, filter: state.filter, recordings: recordingSources(state))
+                    try await edit.export(to: job.url, replaceExisting: false) { [weak self] fraction in
+                        let progress = (Double(index) + fraction) / Double(jobs.count)
+                        await self?.reportExport(progress, for: exportID)
+                    }
+                    completed.append(job.url)
+                    do { try job.saveFinderTags() }
+                    catch { tagFailures.append(job.url.lastPathComponent) }
+                } catch {
+                    failures.append("\(job.size.menuLabel(for: source.originalOutputDimensions)) — \(error.localizedDescription)")
+                }
+                reportExport(Double(index + 1) / Double(jobs.count), for: exportID)
+            }
+            pendingExportID = nil
+            exportProgress = nil
+            busy = false
+            applyRequestedPauseCut()
+            exportedFiles = completed
+            if let first = completed.first {
+                lastExportFolder = first.deletingLastPathComponent()
+                scheduleProjectSave()
+            }
+            status = completed.isEmpty ? "" : completed.count == 1 ? "Video exported." : "\(completed.count) videos exported."
+            if !failures.isEmpty {
+                let message = jobs.count == 1 ? "Export failed." : "Could not export all sizes."
+                error = "\(message)\n\(failures.joined(separator: "\n"))"
+            }
+            if !tagFailures.isEmpty {
+                let note = "Could not save Finder tags for \(tagFailures.joined(separator: ", "))."
+                error = error.map { $0 + "\n" + note } ?? note
+            }
+            if let onComplete { onComplete(completed) }
+            else { revealExport() }
+        }
+    }
+
+    private func reportExport(_ fraction: Double, for id: UUID) {
+        guard pendingExportID == id, fraction.isFinite else { return }
+        exportProgress = max(exportProgress ?? 0, min(1, fraction))
+    }
+
+    func revealExport() {
+        if !exportedFiles.isEmpty { NSWorkspace.shared.activateFileViewerSelecting(exportedFiles) }
+    }
+}
+
+extension EditorModel {
+    func reloadProjects() {
+        guard let projectStore else { return }
+        do { projects = try projectStore.list() }
+        catch { self.error = "Could not load projects. \(error.localizedDescription)" }
+    }
+
+    func showProjectBrowser() {
+        guard projectStore != nil, !busy else { return }
+        pause()
+        stopMusicPreview()
+        guard flushProject(force: !showsProjects) else { return }
+        showsProjects = true
+        reloadProjects()
+    }
+
+    @discardableResult
+    func newProject() -> Bool {
+        guard !busy, flushProject(force: !showsProjects) else { return false }
+        resetProjectEditor()
+        inspectorTab = .video
+        showsProjects = false
+        return true
+    }
+
+    func openProject(_ id: UUID) {
+        guard !busy, let projectStore, flushProject(force: !showsProjects) else { return }
+        if managedProject?.id == id {
+            showsProjects = false
+            return
+        }
+        busy = true
+        status = "Opening project…"
+        Task { [self] in
+            defer {
+                status = ""
+                busy = false
+                applyRequestedPauseCut()
+            }
+            do {
+                let snapshot = try projectStore.load(id)
+                let video = try await SourceVideo(url: projectStore.mediaURL(snapshot.primary, in: id))
+                var recordings: [RecordedClip] = []
+                for saved in snapshot.recordings {
+                    let clip = try await SourceVideo(url: projectStore.mediaURL(saved.media, in: id))
+                    recordings.append(RecordedClip(id: saved.id, source: clip, start: saved.start,
+                                                   projectMedia: saved.media, edits: saved.edits))
+                }
+                var audioSources: [UUID: MusicSource] = [:]
+                var audioMedia: [URL: ProjectMedia] = [:]
+                var music: [MusicClip] = []
+                for saved in snapshot.music {
+                    let audio: MusicSource
+                    if let previous = audioSources[saved.media.id] {
+                        audio = previous
+                    } else {
+                        let file = try projectStore.mediaURL(saved.media, in: id)
+                        audio = try await MusicSource(song: saved.song, file: file)
+                        audioSources[saved.media.id] = audio
+                        audioMedia[file] = saved.media
+                    }
+                    music.append(MusicClip(id: saved.id, music: audio, start: saved.start,
+                                           length: saved.length, volume: saved.volume))
+                }
+                guard flushProject() else { return }
+                resetProjectEditor()
+                managedProject = ManagedProject(id: id, name: snapshot.name, primary: snapshot.primary,
+                                                sourceDirectory: snapshot.sourceDirectory)
+                projectMusic = audioMedia
+                source = video
+                setPresetOptions(snapshot.settings)
+                openedOriginalRecording = snapshot.originalRecording
+                openedLandscapeRecording = snapshot.landscapeRecording
+                detectedSpeech = snapshot.speech
+                captions = snapshot.captions
+                transcribedRecordings = snapshot.transcribedRecordings
+                if !captions.isEmpty, let dictionary = Bundle.main.resourceURL?.appendingPathComponent("vi.dic") {
+                    proofreader = try? VietnameseProofreader(dictionary: dictionary)
+                }
+                if snapshot.primaryCaptionReady {
+                    captionPreparation = captions.contains { $0.recordingID == nil }
+                        ? .ready : .unavailable("No captions were generated.")
+                }
+                timelineZoom = Self.limitedTimelineZoom(snapshot.timelineZoom)
+                lastExportFolder = snapshot.exportFolder
+                inspectorTab = .video
+                edits = EditState(video: snapshot.video, placements: snapshot.placements, recordings: recordings,
+                                  music: music, pauseThreshold: snapshot.appliedPauseThreshold,
+                                  filter: snapshot.settings.filter)
+                guard refresh(resetPosition: true) else { return }
+                seekOnTimeline(to: snapshot.playhead)
+                showsProjects = false
+                preparePrimaryThumbnails(video)
+                for clip in recordings { prepareRecordingThumbnails(clip, project: projectID) }
+            } catch {
+                self.error = "Could not open the project. \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func resetProjectEditor() {
+        pause()
+        previewRefresh?.cancel()
+        thumbnailTask?.cancel()
+        recordingTasks.values.forEach { $0.cancel() }
+        recordingTasks.removeAll()
+        captionTask?.cancel()
+        captionTask = nil
+        recordingCaptionTask?.cancel()
+        recordingCaptionTask = nil
+        captionJobID = UUID()
+        projectSaveTask?.cancel()
+        projectSaveTask = nil
+        projectDirty = false
+        managedProject = nil
+        projectMusic.removeAll()
+        player.replaceCurrentItem(with: nil)
+        source = nil
+        timelineItem = nil
+        musicPlayback = nil
+        previewedRecording = nil
+        soundtrackPreview = nil
+        scrubbing = false
+        resumeAfterScrub = false
+        timeline = nil
+        automaticTimeline = nil
+        edits = EditState()
+        undoStack.removeAll()
+        redoStack.removeAll()
+        selection = nil
+        thumbnails.removeAll()
+        recordingThumbnails.removeAll()
+        proofreader = nil
+        detectedSpeech = nil
+        requestedPauseThreshold = nil
+        pauseCutError = nil
+        captions.removeAll()
+        captionTimes.removeAll()
+        selectedCaptionIDs.removeAll()
+        captionAnchor = nil
+        captionPreparation = .idle
+        recordingCaptionPreparation = .idle
+        transcribedRecordings.removeAll()
+        captionsApplied = false
+        currentTime = 0
+        timelineZoom = 1
+        exportedFiles.removeAll()
+        lastExportFolder = nil
+        status = ""
+    }
+
+    private func prepareProjectVideo(_ url: URL) async throws -> (SourceVideo, ManagedProject?) {
+        let input = try await SourceVideo(url: url)
+        guard let projectStore else { return (input, nil) }
+        let id = UUID()
+        let primary = try await projectStore.importMedia(url, into: id)
+        let project = ManagedProject(id: id, name: url.deletingPathExtension().lastPathComponent, primary: primary,
+                                     sourceDirectory: url.deletingLastPathComponent())
+        return (try await SourceVideo(url: projectStore.mediaURL(primary, in: id)), project)
+    }
+
+    private func preparePrimaryThumbnails(_ video: SourceVideo) {
+        if let project = managedProject?.id, let projectStore, !projectStore.hasThumbnail(for: project) {
+            Task(priority: .utility) { [weak self] in
+                guard let image = await video.makeProjectThumbnail() else { return }
+                projectStore.writeThumbnail(image, for: project)
+                if self?.showsProjects == true { self?.reloadProjects() }
+            }
+        }
+        thumbnailTask = Task(priority: .utility) { [weak self] in
+            let images = await video.makeThumbnails()
+            guard !Task.isCancelled else { return }
+            self?.thumbnails = images
+        }
+    }
+
+    private func refreshProjectOptions() {
+        guard !settingPresetOptions else { return }
+        refresh()
+        scheduleProjectSave()
+    }
+
+    private func scheduleProjectSave() {
+        guard managedProject != nil else { return }
+        projectDirty = true
+        projectSaveTask?.cancel()
+        projectSaveTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(220))
+            guard !Task.isCancelled else { return }
+            self?.flushProject()
+        }
+    }
+
+    @discardableResult
+    func flushProject(force: Bool = false) -> Bool {
+        projectSaveTask?.cancel()
+        projectSaveTask = nil
+        guard let projectStore, let project = managedProject, projectDirty || force else { return true }
+        do {
+            let recordings = try edits.recordings.map { clip in
+                guard let media = clip.projectMedia else { throw CutError.message("A recording is missing.") }
+                return ProjectSnapshot.Recording(id: clip.id, media: media, start: clip.start, edits: clip.edits)
+            }
+            let music = try edits.music.map { clip in
+                let url = clip.music.asset.url
+                let media = try projectMusic[url] ?? projectStore.copyMedia(url, into: project.id)
+                projectMusic[url] = media
+                return ProjectSnapshot.Audio(id: clip.id, media: media, song: clip.music.song, start: clip.start,
+                                             length: clip.length, volume: clip.volume)
+            }
+            let primaryReady: Bool
+            switch captionPreparation {
+            case .ready: primaryReady = true
+            case .unavailable: primaryReady = detectedSpeech?.isEmpty == true
+            case .idle, .finding: primaryReady = false
+            }
+            try projectStore.save(ProjectSnapshot(
+                id: project.id, name: project.name, primary: project.primary, sourceDirectory: project.sourceDirectory,
+                video: edits.video, placements: edits.placements, recordings: recordings, music: music,
+                settings: presetSettings, appliedPauseThreshold: edits.pauseThreshold, speech: detectedSpeech,
+                captions: captions, primaryCaptionReady: primaryReady, transcribedRecordings: transcribedRecordings,
+                originalRecording: openedOriginalRecording, landscapeRecording: openedLandscapeRecording,
+                timelineZoom: timelineZoom, playhead: currentTime, exportFolder: lastExportFolder
+            ))
+            projectDirty = false
+            return true
+        } catch {
+            self.error = "Could not save the project. \(error.localizedDescription)"
+            return false
+        }
+    }
+}

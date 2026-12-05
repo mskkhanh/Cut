@@ -1,0 +1,478 @@
+import Foundation
+import Security
+
+enum PublishDestination: String, CaseIterable, Identifiable {
+    case local = "Save Locally"
+    case youtube = "YouTube"
+    case tiktok = "TikTok Inbox"
+    case tiktokStudio = "TikTok Studio"
+
+    var id: Self { self }
+}
+
+struct PublishingError: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+    init(_ message: String) { self.message = message }
+}
+
+struct PublishAccount<Credential: Codable>: Codable {
+    let id: String
+    let name: String
+    let credential: Credential
+}
+
+struct YouTubeCredentials: Codable {
+    let clientID: String
+    let clientSecret: String?
+
+    static func importDesktopJSON(_ data: Data) throws -> Self {
+        struct Configuration: Decodable {
+            let installed: YouTubeCredentials
+        }
+        guard let configuration = try? JSONDecoder().decode(Configuration.self, from: data),
+              configuration.installed.clientID.hasSuffix(".apps.googleusercontent.com") else {
+            throw PublishingError("Choose a Google OAuth client JSON file for a Desktop app.")
+        }
+        return configuration.installed
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case clientID = "client_id"
+        case clientSecret = "client_secret"
+    }
+}
+
+struct YouTubeLogin: Codable {
+    let client: YouTubeCredentials
+    let refreshToken: String
+}
+
+enum YouTubeVisibility: String, CaseIterable, Identifiable, Encodable {
+    case `private`, unlisted, `public`
+    var id: Self { self }
+}
+
+struct YouTubePost: Encodable {
+    struct Snippet: Encodable {
+        let title: String
+        let description: String
+        let tags: [String]
+        let categoryId = "22"
+
+        init(title: String, description: String, tagInput: String) {
+            self.title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.description = description
+            var seen = Set<String>()
+            let separators = CharacterSet(charactersIn: ",").union(.newlines)
+            tags = tagInput.components(separatedBy: separators)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty && seen.insert($0.lowercased()).inserted }
+        }
+
+        var issue: String? {
+            if title.isEmpty || title.count > 100 || title.contains("<") || title.contains(">") {
+                return "Use a title of 1–100 characters without angle brackets."
+            }
+            if description.count > 5_000 || description.contains("<") || description.contains(">") {
+                return "Use up to 5,000 characters in the description and remove angle brackets."
+            }
+            if tags.contains(where: { tag in
+                let scalars = tag.unicodeScalars
+                return tag.count > 100 || (scalars.count == 1 && (scalars.first?.value ?? .max) <= 0xff)
+            }) {
+                return "Use up to 100 characters per tag. YouTube drops single Latin-1 characters."
+            }
+            // The service counts separators and quotes around tags that contain spaces.
+            let tagLength = tags.reduce(max(0, tags.count - 1)) { sum, tag in
+                sum + tag.count + (tag.contains(" ") ? 2 : 0)
+            }
+            return tagLength > 500 ? "Shorten your tags to a total of 500 characters or fewer." : nil
+        }
+    }
+
+    struct Status: Encodable {
+        let privacyStatus: YouTubeVisibility
+        let selfDeclaredMadeForKids: Bool
+    }
+
+    let snippet: Snippet
+    let status: Status
+}
+
+private final class PublishTransfer: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let report: (@Sendable (Double) -> Void)?
+
+    init(report: (@Sendable (Double) -> Void)? = nil) {
+        self.report = report
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64,
+                    totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {
+        if totalBytesExpectedToSend > 0 {
+            report?(min(1, Double(totalBytesSent) / Double(totalBytesExpectedToSend)))
+        }
+    }
+}
+
+private struct PublishingHTTP {
+    let session: URLSession
+
+    static let session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 90
+        configuration.timeoutIntervalForResource = 3600
+        return URLSession(configuration: configuration)
+    }()
+
+    func data(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let (data, response) = try await session.data(for: request, delegate: PublishTransfer())
+        return (data, try http(response))
+    }
+
+    func upload(_ request: URLRequest, file: URL, progress: @escaping @Sendable (Double) -> Void) async throws -> (Data, HTTPURLResponse) {
+        let (data, response) = try await session.upload(for: request, fromFile: file, delegate: PublishTransfer(report: progress))
+        return (data, try http(response))
+    }
+
+    func upload(_ request: URLRequest, bytes: Data, progress: @escaping @Sendable (Double) -> Void) async throws -> HTTPURLResponse {
+        let (_, response) = try await session.upload(for: request, from: bytes, delegate: PublishTransfer(report: progress))
+        return try http(response)
+    }
+
+    private func http(_ response: URLResponse) throws -> HTTPURLResponse {
+        guard let http = response as? HTTPURLResponse else {
+            throw PublishingError("The service returned an invalid response.")
+        }
+        return http
+    }
+
+    static func uploadURL(_ raw: String?, hosts: Set<String>) -> URL? {
+        guard let raw, let url = URL(string: raw), url.scheme == "https",
+              let host = url.host?.lowercased(), hosts.contains(host),
+              url.user == nil, url.password == nil, url.port == nil || url.port == 443,
+              url.fragment == nil else { return nil }
+        return url
+    }
+
+    static func fileSize(_ file: URL) throws -> Int {
+        let values = try file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        guard values.isRegularFile == true, let count = values.fileSize, count > 0 else {
+            throw PublishingError("The exported MP4 is empty or unavailable.")
+        }
+        return count
+    }
+}
+
+private extension URLRequest {
+    mutating func authorize(_ token: String) {
+        setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+    }
+
+    mutating func setJSON<T: Encodable>(_ body: T) throws {
+        httpMethod = "POST"
+        setValue("application/json", forHTTPHeaderField: "Content-Type")
+        httpBody = try JSONEncoder().encode(body)
+    }
+}
+
+struct YouTubeAPI {
+    static let scopes = ["https://www.googleapis.com/auth/youtube.upload", "https://www.googleapis.com/auth/youtube.readonly"]
+    private let http: PublishingHTTP
+
+    init(session: URLSession? = nil) {
+        http = PublishingHTTP(session: session ?? PublishingHTTP.session)
+    }
+
+    struct Token: Decodable {
+        let access_token: String
+        let refresh_token: String?
+        let scope: String?
+    }
+
+    private func token(client: YouTubeCredentials, form: [String: String]) async throws -> Token {
+        var fields = form
+        fields["client_id"] = client.clientID
+        fields["client_secret"] = client.clientSecret
+        var request = URLRequest(url: URL(string: "https://oauth2.googleapis.com/token")!)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        request.httpBody = Data(fields.sorted { $0.key < $1.key }.map { key, value in
+            key + "=" + (value.addingPercentEncoding(withAllowedCharacters: allowed) ?? "")
+        }.joined(separator: "&").utf8)
+        let (data, response) = try await http.data(request)
+        guard response.statusCode == 200, let token = try? JSONDecoder().decode(Token.self, from: data),
+              !token.access_token.isEmpty else {
+            throw PublishingError("Google authorization failed (HTTP \(response.statusCode)). Check your OAuth client or reconnect YouTube.")
+        }
+        if let scope = token.scope, !Set(Self.scopes).isSubset(of: Set(scope.split(separator: " ").map(String.init))) {
+            throw PublishingError("Reconnect YouTube and grant both requested permissions.")
+        }
+        return token
+    }
+
+    func connect(client: YouTubeCredentials, callback: YouTubeOAuth.Grant) async throws -> PublishAccount<YouTubeLogin> {
+        let token = try await token(client: client, form: [
+            "grant_type": "authorization_code", "code": callback.code,
+            "redirect_uri": callback.redirect.absoluteString, "code_verifier": callback.verifier
+        ])
+        guard let refresh = token.refresh_token, !refresh.isEmpty else {
+            throw PublishingError("Google did not grant offline access. Reconnect YouTube and approve the consent screen.")
+        }
+        let channel = try await account(token.access_token)
+        return PublishAccount(id: channel.id, name: channel.snippet.title,
+                              credential: YouTubeLogin(client: client, refreshToken: refresh))
+    }
+
+    private struct Channel: Decodable {
+        struct Snippet: Decodable { let title: String }
+        let id: String
+        let snippet: Snippet
+    }
+
+    private func account(_ token: String) async throws -> Channel {
+        var request = URLRequest(url: URL(string: "https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true")!)
+        request.authorize(token)
+        let (data, response) = try await http.data(request)
+        struct Channels: Decodable { let items: [Channel]? }
+        guard response.statusCode == 200 else {
+            throw PublishingError("Could not read your YouTube channel (HTTP \(response.statusCode)). Check that YouTube Data API v3 is enabled.")
+        }
+        guard let channels = try JSONDecoder().decode(Channels.self, from: data).items, channels.count == 1,
+              let channel = channels.first else {
+            throw PublishingError("Google did not return a single channel. Sign in again and select the YouTube channel you want to use.")
+        }
+        return channel
+    }
+
+    struct Video: Decodable {
+        struct Status: Decodable { let privacyStatus: String? }
+        let id: String
+        let status: Status?
+        var url: URL? {
+            guard id.wholeMatch(of: /[A-Za-z0-9_-]{11}/) != nil else { return nil }
+            return URL(string: "https://youtu.be/" + id)
+        }
+    }
+
+    func upload(file: URL, post: YouTubePost, connection: PublishAccount<YouTubeLogin>,
+                progress: @escaping @Sendable (Double) -> Void) async throws -> Video {
+        if let issue = post.snippet.issue { throw PublishingError(issue) }
+        let bytes = try PublishingHTTP.fileSize(file)
+        let token = try await token(client: connection.credential.client, form: [
+            "grant_type": "refresh_token", "refresh_token": connection.credential.refreshToken
+        ])
+        let channel = try await account(token.access_token)
+        guard channel.id == connection.id else {
+            throw PublishingError("The authorized YouTube channel changed. Reconnect before uploading.")
+        }
+        var start = URLRequest(url: URL(string: "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status")!)
+        try start.setJSON(post)
+        start.authorize(token.access_token)
+        start.setValue("video/mp4", forHTTPHeaderField: "X-Upload-Content-Type")
+        start.setValue(String(bytes), forHTTPHeaderField: "X-Upload-Content-Length")
+        let (_, response) = try await http.data(start)
+        guard (200..<300).contains(response.statusCode),
+              let location = PublishingHTTP.uploadURL(response.value(forHTTPHeaderField: "Location"),
+                                                      hosts: ["www.googleapis.com", "youtube.googleapis.com", "upload.youtube.com"]) else {
+            throw PublishingError("YouTube could not start the upload (HTTP \(response.statusCode)). Check permissions and your API quota.")
+        }
+        var finish = URLRequest(url: location)
+        finish.httpMethod = "PUT"
+        finish.authorize(token.access_token)
+        finish.setValue("video/mp4", forHTTPHeaderField: "Content-Type")
+        finish.setValue(String(bytes), forHTTPHeaderField: "Content-Length")
+        let (data, completed) = try await http.upload(finish, file: file, progress: progress)
+        guard (200..<300).contains(completed.statusCode),
+              let video = try? JSONDecoder().decode(Video.self, from: data), video.url != nil else {
+            throw PublishingError("YouTube did not confirm the upload (HTTP \(completed.statusCode)). Check YouTube Studio before retrying.")
+        }
+        return video
+    }
+}
+
+struct TikTokAPI {
+    private let http: PublishingHTTP
+
+    init(session: URLSession? = nil) {
+        http = PublishingHTTP(session: session ?? PublishingHTTP.session)
+    }
+
+    private struct Response<Value: Decodable>: Decodable {
+        struct ServiceError: Decodable { let code: String }
+        let data: Value?
+        let error: ServiceError?
+    }
+
+    private func call<Value: Decodable>(_ request: URLRequest) async throws -> Value {
+        let (data, httpResponse) = try await http.data(request)
+        let response = try? JSONDecoder().decode(Response<Value>.self, from: data)
+        guard httpResponse.statusCode == 200, response?.error?.code == "ok", let value = response?.data else {
+            let code = response?.error?.code
+            let detail = code.flatMap { $0.wholeMatch(of: /[a-z_0-9]{1,80}/) != nil ? $0 : nil }
+            let reason = detail ?? "HTTP \(httpResponse.statusCode)"
+            throw PublishingError("TikTok could not complete the request (\(reason)). Check your token and app permissions.")
+        }
+        return value
+    }
+
+    func account(_ rawToken: String) async throws -> PublishAccount<String> {
+        let token = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !token.isEmpty, token.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil else {
+            throw PublishingError("Enter the user access token from your approved TikTok app.")
+        }
+        struct Account: Decodable {
+            struct User: Decodable {
+                let open_id: String
+                let display_name: String
+            }
+            let user: User
+        }
+        var request = URLRequest(url: URL(string: "https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name")!)
+        request.authorize(token)
+        let account: Account = try await call(request)
+        return PublishAccount(id: account.user.open_id, name: account.user.display_name, credential: token)
+    }
+
+    struct Chunks {
+        let bytes: Int
+        var chunkSize: Int { bytes <= 64_000_000 ? bytes : 8_000_000 }
+        var count: Int { bytes / chunkSize }
+
+        func range(at index: Int) -> Range<Int> {
+            let start = index * chunkSize
+            let end = index == count - 1 ? bytes : start + chunkSize
+            return start..<end
+        }
+    }
+
+    enum Receipt {
+        case inInbox
+        case processing(reference: String)
+    }
+
+    func upload(file: URL, connection: PublishAccount<String>,
+                progress: @escaping @Sendable (Double) -> Void) async throws -> Receipt {
+        let bytes = try PublishingHTTP.fileSize(file)
+        let chunks = Chunks(bytes: bytes)
+        guard bytes <= 4 * 1024 * 1024 * 1024 else {
+            throw PublishingError("The video exceeds TikTok’s 4 GB upload limit.")
+        }
+        let active = try await account(connection.credential)
+        guard active.id == connection.id else {
+            throw PublishingError("The authorized TikTok account changed. Reconnect before uploading.")
+        }
+        struct Start: Encodable {
+            struct Source: Encodable {
+                let source = "FILE_UPLOAD"
+                let video_size: Int
+                let chunk_size: Int
+                let total_chunk_count: Int
+            }
+            let source_info: Source
+        }
+        struct Transfer: Decodable {
+            let publish_id: String
+            let upload_url: String
+        }
+        var start = URLRequest(url: URL(string: "https://open.tiktokapis.com/v2/post/publish/inbox/video/init/")!)
+        try start.setJSON(Start(source_info: .init(video_size: bytes, chunk_size: chunks.chunkSize, total_chunk_count: chunks.count)))
+        start.authorize(connection.credential)
+        let transfer: Transfer = try await call(start)
+        guard let location = PublishingHTTP.uploadURL(transfer.upload_url, hosts: ["open-upload.tiktokapis.com"]) else {
+            throw PublishingError("TikTok returned an invalid upload destination.")
+        }
+        let input = try FileHandle(forReadingFrom: file)
+        defer { try? input.close() }
+        for index in 0..<chunks.count {
+            let range = chunks.range(at: index)
+            var send = URLRequest(url: location)
+            send.httpMethod = "PUT"
+            send.setValue("video/mp4", forHTTPHeaderField: "Content-Type")
+            send.setValue("bytes \(range.lowerBound)-\(range.upperBound - 1)/\(bytes)", forHTTPHeaderField: "Content-Range")
+            send.setValue(String(range.count), forHTTPHeaderField: "Content-Length")
+            let response: HTTPURLResponse
+            if chunks.count == 1 {
+                (_, response) = try await http.upload(send, file: file, progress: progress)
+            } else {
+                guard let data = try input.read(upToCount: range.count), data.count == range.count else {
+                    throw PublishingError("The exported video changed during upload.")
+                }
+                response = try await http.upload(send, bytes: data) { fraction in
+                    progress((Double(range.lowerBound) + fraction * Double(range.count)) / Double(bytes))
+                }
+            }
+            let expected = index == chunks.count - 1 ? 201 : 206
+            guard response.statusCode == expected else {
+                throw PublishingError("TikTok did not confirm the video data (HTTP \(response.statusCode)). Check your Inbox before retrying.")
+            }
+            progress(Double(range.upperBound) / Double(bytes))
+        }
+        return try await waitForInbox(id: transfer.publish_id, token: connection.credential)
+    }
+
+    private func waitForInbox(id: String, token: String) async throws -> Receipt {
+        struct Status: Decodable { let status: String }
+        var request = URLRequest(url: URL(string: "https://open.tiktokapis.com/v2/post/publish/status/fetch/")!)
+        try request.setJSON(["publish_id": id])
+        request.authorize(token)
+        for attempt in 0..<4 {
+            if attempt > 0 { try await Task.sleep(for: .seconds(3)) }
+            guard let response: Status = try? await call(request) else { break }
+            switch response.status {
+            case "SEND_TO_USER_INBOX", "PUBLISH_COMPLETE": return .inInbox
+            case "FAILED": throw PublishingError("TikTok received the file but could not prepare the draft.")
+            default: continue
+            }
+        }
+        return .processing(reference: id)
+    }
+}
+
+enum PublishingKeychain {
+    private static func query(_ destination: PublishDestination) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: (Bundle.main.bundleIdentifier ?? "local.khanh.cut") + ".Publishing",
+         kSecAttrAccount as String: destination.rawValue]
+    }
+
+    static func read<T: Decodable>(_ destination: PublishDestination) throws -> T? {
+        var request = query(destination)
+        request[kSecReturnData as String] = true
+        request[kSecMatchLimit as String] = kSecMatchLimitOne
+        var value: CFTypeRef?
+        let status = SecItemCopyMatching(request as CFDictionary, &value)
+        if status == errSecItemNotFound { return nil }
+        try check(status)
+        guard let data = value as? Data else { throw PublishingError("The saved connection could not be read.") }
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    static func save<T: Encodable>(_ value: T, for destination: PublishDestination) throws {
+        let key = query(destination)
+        let data = [kSecValueData as String: try JSONEncoder().encode(value)]
+        let status = SecItemUpdate(key as CFDictionary, data as CFDictionary)
+        if status == errSecItemNotFound {
+            try check(SecItemAdd(key.merging(data) { _, new in new } as CFDictionary, nil))
+        } else {
+            try check(status)
+        }
+    }
+
+    static func remove(_ destination: PublishDestination) throws {
+        let status = SecItemDelete(query(destination) as CFDictionary)
+        if status != errSecItemNotFound { try check(status) }
+    }
+
+    private static func check(_ status: OSStatus) throws {
+        guard status == errSecSuccess else {
+            throw PublishingError("macOS Keychain could not access the connection (\(status)).")
+        }
+    }
+}
