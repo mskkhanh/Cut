@@ -26,6 +26,13 @@ struct ProjectSnapshot: Codable {
         let volume: Double
     }
 
+    struct Podcast: Codable {
+        let voice: String
+        let avatar: ProjectMedia?
+        let picture: ProjectMedia?
+        let pictureTitle: String?
+    }
+
     var version = 1
     let id: UUID
     let name: String
@@ -47,6 +54,7 @@ struct ProjectSnapshot: Codable {
     let timelineZoom: Double
     let playhead: Double
     let exportFolder: URL?
+    var podcast: Podcast?
 }
 
 struct ProjectSummary: Identifiable {
@@ -128,9 +136,9 @@ struct ProjectStore: Sendable {
             .sorted { $0.updatedAt > $1.updatedAt }
     }
 
-    func writeThumbnail(_ image: CGImage, for project: UUID) {
+    func writeThumbnail(_ image: CGImage, for project: UUID, replacing: Bool = false) {
         let output = thumbnail(for: project)
-        guard !FileManager.default.fileExists(atPath: output.path),
+        guard replacing || !FileManager.default.fileExists(atPath: output.path),
               let destination = CGImageDestinationCreateWithURL(output as CFURL, UTType.jpeg.identifier as CFString, 1, nil)
         else { return }
         CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.83] as CFDictionary)

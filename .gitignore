@@ -20,3 +20,4 @@ xcuserdata/
 client_secret*.json
 *.p12
 *.pem
+__pycache__/

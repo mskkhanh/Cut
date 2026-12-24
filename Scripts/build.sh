@@ -29,6 +29,7 @@ cp "$engine/ggml-large-v3-turbo-q5_0.bin" "$engine/ggml-silero-v5.1.2.bin" \
     "$engine/whisper.cpp-1.8.3/LICENSE" "$resources/"
 cp "$root"/Resources/vi.dic "$root"/Resources/*license*.txt "$resources/"
 cp "$root/Resources/Music/archive.json" "$resources/Music/"
+cp -R "$root/Resources/Voice" "$resources/"
 cp "$root/Resources/Info.plist" "$app/Contents/"
 xcrun swiftc -module-cache-path "$engine/swift-cache" "$root/Scripts/Icon.swift" -o "$staging/icon"
 "$staging/icon" "$resources/Cut.icns"

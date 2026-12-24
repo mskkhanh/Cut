@@ -30,6 +30,8 @@ struct EditingTimeline: View {
         let location: CGPoint
     }
 
+    private var videoTop: Double { rulerHeight + trackSpacing + (editor.podcast == nil ? 0 : musicHeight + trackSpacing) }
+
     private var recordingRows: [[EditorModel.RecordedClip]] {
         var rows: [[EditorModel.RecordedClip]] = []
         for clip in editor.stagedRecordings.sorted(by: { $0.start < $1.start }) {
@@ -43,15 +45,18 @@ struct EditingTimeline: View {
     }
 
     var body: some View {
-        let showRecordings = editor.source != nil
+        let isPodcast = editor.podcast != nil
+        let showRecordings = editor.source != nil && (!isPodcast || !editor.stagedRecordings.isEmpty)
         let rows = recordingRows
         let visibleRows = min(3, max(1, rows.count))
         let recordingsHeight = Double(visibleRows) * recordingHeight + Double(visibleRows - 1) * trackSpacing
         let lanesHeight = rulerHeight + videoHeight + musicHeight + 2 * trackSpacing
             + (showRecordings ? recordingsHeight + trackSpacing : 0)
+            + (isPodcast ? 2 * (musicHeight + trackSpacing) : 0)
         return HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: trackSpacing) {
                 Spacer().frame(height: rulerHeight)
+                if isPodcast { trackLabel("Background Picture", systemImage: "photo", height: musicHeight) }
                 Menu {
                     Toggle("Show Clip Titles", isOn: $showClipTitles)
                 } label: {
@@ -59,6 +64,7 @@ struct EditingTimeline: View {
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
+                .frame(height: videoHeight)
                 .accessibilityLabel("Video Track Options")
                 if showRecordings {
                     Image(systemName: "rectangle.stack")
@@ -70,6 +76,7 @@ struct EditingTimeline: View {
                         .help("Video Track 2")
                         .accessibilityLabel("Video Track 2")
                 }
+                if isPodcast { trackLabel("Voice", systemImage: "waveform", height: musicHeight) }
                 trackLabel("Music", systemImage: "music.note", height: musicHeight)
                     .contentShape(Rectangle())
                     .onTapGesture(count: 2, perform: editor.openMusicLibrary)
@@ -88,10 +95,12 @@ struct EditingTimeline: View {
                     ZStack(alignment: .topLeading) {
                         VStack(spacing: trackSpacing) {
                             ruler(width: width, scale: scale)
+                            if isPodcast { pictureLane(width: width, scale: scale) }
                             videoLane(width: width, scale: scale)
                             if showRecordings {
                                 recordingLane(rows: rows, width: width, scale: scale, height: recordingsHeight)
                             }
+                            if isPodcast { voiceLane(width: width, scale: scale) }
                             musicLane(width: width, scale: scale)
                         }
                         .padding(.horizontal, inset)
@@ -324,7 +333,7 @@ struct EditingTimeline: View {
     }
 
     private func videoDragPreview(_ drag: VideoDrag, scale: Double) -> some View {
-        let top = rulerHeight + trackSpacing
+        let top = videoTop
         let position = videoTarget(for: drag.video, at: drag.location, scale: scale)
         let width = max(34, min(160, drag.duration * scale))
         return ZStack(alignment: .topLeading) {
@@ -340,7 +349,7 @@ struct EditingTimeline: View {
     }
 
     private func videoTarget(for video: DraggedVideo, at location: CGPoint, scale: Double) -> Double? {
-        let top = rulerHeight + trackSpacing
+        let top = videoTop
         let right = inset + editor.timelineExtent * scale
         guard (top...(top + videoHeight)).contains(location.y), (inset...right).contains(location.x),
               let timeline = editor.timeline else { return nil }
@@ -351,11 +360,115 @@ struct EditingTimeline: View {
         }
     }
 
+    private func emptyLane(_ title: String) -> some View {
+        Label(title, systemImage: "plus")
+            .font(.system(size: 10))
+            .foregroundStyle(.secondary)
+            .padding(.leading, 8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+    }
+
+    private func pictureLane(width: Double, scale: Double) -> some View {
+        ZStack(alignment: .leading) {
+            RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.045))
+            if let picture = editor.podcastPicture {
+                podcastTile(.picture, width: editor.duration > 0 ? editor.duration * scale : width, help: "Click to select, then press D or Delete to remove") {
+                    Image(decorative: picture.image, scale: 1).resizable().scaledToFill()
+                        .frame(width: musicHeight * 1.5, height: musicHeight).clipped()
+                    Text(picture.title)
+                }
+                .contextMenu {
+                    Button("Choose Another Picture…", action: editor.choosePicture)
+                    Button("Delete") { editor.select(.picture); editor.deleteSelection() }
+                }
+            } else {
+                Button(action: editor.choosePicture) { emptyLane("Add a background picture") }
+                    .buttonStyle(.plain)
+                    .help("Click to choose, or drop a picture here")
+            }
+        }
+        .frame(width: width, height: musicHeight)
+        .clipped()
+        .onDrop(of: [.fileURL], isTargeted: nil) { drop($0, use: editor.setPicture) }
+        .disabled(editor.busy)
+    }
+
+    private func voiceLane(width: Double, scale: Double) -> some View {
+        ZStack(alignment: .leading) {
+            RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.045))
+            if editor.hasVoice {
+                ForEach(voiceSpans, id: \.start) { span in
+                    podcastTile(.voice, width: span.duration * scale, help: "Click to select, then press D or Delete to remove") {
+                        Image(systemName: "waveform").padding(.leading, 6)
+                        Text(editor.podcast?.voice ?? "")
+                    }
+                    .offset(x: span.start * scale)
+                }
+                .contextMenu {
+                    Button("Choose Another Voice…", action: editor.chooseVoice)
+                    Button("Delete") { editor.select(.voice); editor.deleteSelection() }
+                }
+            } else {
+                Button(action: editor.chooseVoice) { emptyLane("Add a voice") }
+                    .buttonStyle(.plain)
+                    .help("Click to choose, or drop an audio file here")
+            }
+        }
+        .frame(width: width, height: musicHeight)
+        .clipped()
+        .onDrop(of: [.fileURL], isTargeted: nil) { drop($0, use: editor.replaceVoice) }
+        .disabled(editor.busy)
+    }
+
+    /// Cuts inside the voice are shown on the video track, so pieces that touch are one here.
+    private var voiceSpans: [Span] {
+        (editor.timeline?.clips ?? []).filter { $0.recordingID == nil }.reduce(into: []) { spans, clip in
+            if let last = spans.last, abs(last.end - clip.start) < 0.001 {
+                spans[spans.count - 1] = Span(start: last.start, end: clip.end)
+            } else {
+                spans.append(Span(start: clip.start, end: clip.end))
+            }
+        }
+    }
+
+    private func podcastTile(_ item: EditorModel.TimelineSelection, width: Double, help: String,
+                             @ViewBuilder content: () -> some View) -> some View {
+        let selected = editor.selection == item
+        return Button { editor.select(item) } label: {
+            HStack(spacing: 6, content: content)
+                .font(.system(size: 10, weight: .medium))
+                .lineLimit(1)
+                .frame(width: max(1, width - 1), height: musicHeight, alignment: .leading)
+                .foregroundStyle(.white)
+                .background(Color(white: 0.18), in: RoundedRectangle(cornerRadius: 5))
+                .clipShape(RoundedRectangle(cornerRadius: 5))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 5)
+                        .strokeBorder(Color(white: selected ? 0.60 : 0.36), lineWidth: 1 / displayScale)
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .help(help)
+    }
+
+    private func drop(_ providers: [NSItemProvider], use: @escaping @MainActor (URL) -> Void) -> Bool {
+        guard let provider = providers.first else { return false }
+        _ = provider.loadObject(ofClass: URL.self) { url, _ in
+            if let url, url.isFileURL { Task { @MainActor in use(url) } }
+        }
+        return true
+    }
+
     private func musicLane(width: Double, scale: Double) -> some View {
         ZStack(alignment: .leading) {
             RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.045))
             if editor.musicClips.isEmpty && editor.duration > 0 {
-                Text("No music").font(.system(size: 10)).foregroundStyle(.tertiary).padding(.leading, 8)
+                Button(action: editor.openMusicLibrary) { emptyLane("Add music") }
+                    .buttonStyle(.plain)
+                    .help("Open the music library")
             }
             ForEach(editor.musicClips) { clip in
                 MusicLaneClip(editor: editor, clip: clip, scale: scale, height: musicHeight, coordinateSpace: space)
@@ -474,6 +587,8 @@ struct EditingShortcuts: NSViewRepresentable {
                         if !event.isARepeat { editor.deleteSelection() }
                     } else if modifiers.isEmpty && (event.keyCode == 51 || event.keyCode == 117) && editor.canDeleteTranscript {
                         if !event.isARepeat { editor.deleteSelectedCaptions() }
+                    } else if modifiers.subtracting(.function).isEmpty && (event.keyCode == 51 || event.keyCode == 117) && editor.canDelete {
+                        if !event.isARepeat { editor.deleteSelection() }
                     } else if shortcuts.matches(.play, event) && editor.canPlay {
                         if !event.isARepeat { editor.togglePlayback() }
                     } else if modifiers == .command && character == "z" && editor.canUndo {

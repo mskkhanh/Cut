@@ -27,11 +27,16 @@ enum SelfTest {
         guard inputs.count == 4 || inputs.count == 6 else {
             throw CutError.message("Usage: SelfTest resources fixture no-audio scratch [sample output]")
         }
-        // Scripts/test.sh runs the two parts at the same time. They share only fixtures.
+        // Scripts/test.sh runs the three parts at the same time. They share only fixtures.
         let part = ProcessInfo.processInfo.environment["CUT_TEST_PART"]
+        if part == nil || part == "voice" {
+            try await VoiceTest.run(resources: inputs[0], video: inputs[1], scratch: inputs[3])
+        }
+        if part == "voice" { return }
         if part != "editing" {
             try await PublishingTest.run(inputs[1])
             try await RecordingTest.run(scratch: inputs[3])
+            try await PodcastTest.run(scratch: inputs[3])
         }
         if part == "recording" { return }
         let resources = inputs[0]

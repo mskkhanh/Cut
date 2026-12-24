@@ -90,8 +90,11 @@ struct VideoEdit {
 
     init(source: SourceVideo, timeline: CutTimeline, captions: [Caption], size: OutputSize, framing: Framing,
          music: [MusicClip] = [], captionStyle: SubtitleStyle = .outline, filter: VideoFilter = .original,
-         recordings: [UUID: SourceVideo] = [:]) throws {
+         recordings: [UUID: SourceVideo] = [:],
+         podcast: PodcastScene? = nil, picture: PodcastPicture? = nil) throws {
         let edit = AVMutableComposition()
+        let renderSize = size.dimensions(for: source.originalOutputDimensions)
+        let art = try podcast.map { try PodcastArt(size: renderSize, avatar: $0.avatar, background: picture?.image) }
         let clips = try timeline.continuousClips.map { clip in
             guard let id = clip.recordingID else { return (clip, source) }
             guard let recording = recordings[id] else { throw CutError.message("A recorded clip is unavailable.") }
@@ -135,7 +138,10 @@ struct VideoEdit {
             instructions.append(VideoInstruction(
                 range: CMTimeRange(start: destination, duration: range.duration),
                 trackID: track.trackID, transform: media.transform, captions: words,
-                framing: framing, captionStyle: captionStyle, filter: filter
+                framing: framing, captionStyle: captionStyle, filter: filter,
+                podcast: clip.recordingID == nil ? art.flatMap { art in
+                    podcast.map { .init(art: art, wave: $0.wave, start: clip.source.start) }
+                } : nil
             ))
             destination = destination + range.duration
         }
@@ -164,7 +170,7 @@ struct VideoEdit {
         }
 
         let result = AVMutableVideoComposition()
-        result.renderSize = size.dimensions(for: source.originalOutputDimensions)
+        result.renderSize = renderSize
         result.frameDuration = CMTime(value: 1, timescale: 30)
         result.customVideoCompositorClass = WordCompositor.self
         result.instructions = instructions
@@ -249,9 +255,20 @@ final class VideoInstruction: NSObject, AVVideoCompositionInstructionProtocol, @
     let framing: Framing
     let captionStyle: SubtitleStyle
     let filter: VideoFilter
+    let podcast: Podcast?
+
+    struct Podcast {
+        let art: PodcastArt
+        let wave: PodcastWave
+        /// Where the clip starts in the recording.
+        let start: Double
+
+        func frame(at time: Double) -> CIImage? { art.frame(bars: wave.bars(at: PodcastWave.frame(at: start + time))) }
+    }
 
     init(range: CMTimeRange, trackID: CMPersistentTrackID, transform: CGAffineTransform,
-         captions: [Caption], framing: Framing, captionStyle: SubtitleStyle, filter: VideoFilter) {
+         captions: [Caption], framing: Framing, captionStyle: SubtitleStyle, filter: VideoFilter,
+         podcast: Podcast? = nil) {
         timeRange = range
         self.trackID = trackID
         self.transform = transform
@@ -259,6 +276,7 @@ final class VideoInstruction: NSObject, AVVideoCompositionInstructionProtocol, @
         self.framing = framing
         self.captionStyle = captionStyle
         self.filter = filter
+        self.podcast = podcast
         requiredSourceTrackIDs = [NSNumber(value: trackID)]
     }
 
@@ -299,36 +317,23 @@ final class WordCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
     func renderContextChanged(_ newRenderContext: AVVideoCompositionRenderContext) {}
 
     func startRequest(_ request: AVAsynchronousVideoCompositionRequest) {
+        let size = request.renderContext.size
+        let bounds = CGRect(origin: .zero, size: size)
         guard let instruction = request.videoCompositionInstruction as? VideoInstruction,
-              let source = request.sourceFrame(byTrackID: instruction.trackID),
+              let picture = picture(for: instruction, in: request, size: size),
               let target = request.renderContext.newPixelBuffer() else {
             request.finish(with: CutError.message("Could not render a video frame."))
             return
         }
-
-        let size = request.renderContext.size
-        let bounds = CGRect(origin: .zero, size: size)
-        let input = CIImage(cvPixelBuffer: source)
-        // AVFoundation's preferred transform uses top-left coordinates.
-        let orientedRect = input.extent.applying(instruction.transform).standardized
-        let flipInput = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: input.extent.height)
-        let flipOutput = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: -orientedRect.minX, ty: orientedRect.maxY)
-        let transform = flipInput.concatenating(instruction.transform).concatenating(flipOutput)
-        let oriented = input.transformed(by: transform)
-        let xScale = size.width / oriented.extent.width
-        let yScale = size.height / oriented.extent.height
-        let scale = instruction.framing == .fill ? max(xScale, yScale) : min(xScale, yScale)
-        let scaled = oriented.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        let placed = scaled.transformed(by: CGAffineTransform(translationX: (size.width - scaled.extent.width) / 2,
-                                                              y: (size.height - scaled.extent.height) / 2))
-        let filtered = instruction.filter.apply(to: placed)
+        let filtered = instruction.filter.apply(to: picture)
         var frame = filtered.composited(over: CIImage(color: .black).cropped(to: bounds)).cropped(to: bounds)
         let time = request.compositionTime.seconds
         let style = instruction.captionStyle
         if let word = instruction.caption(at: time),
            let overlay = label(word.text, width: size.width, style: style) {
             let motion = style.animation(elapsed: time - word.span.start, duration: word.span.duration, width: size.width)
-            let bottom = size.height * (size.height > size.width ? 0.22 : 0.18)
+            let bottom = max(size.height * (size.height > size.width ? 0.22 : 0.18),
+                             instruction.podcast?.art.captionBottom ?? 0)
             var layer = overlay.transformed(by: CGAffineTransform(scaleX: motion.scale, y: motion.scale))
             if motion.opacity < 1 {
                 layer = layer.applyingFilter("CIColorMatrix", parameters: [
@@ -343,6 +348,27 @@ final class WordCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
         }
         context.render(frame, to: target, bounds: bounds, colorSpace: colorSpace)
         request.finish(withComposedVideoFrame: target)
+    }
+
+    private func picture(for instruction: VideoInstruction, in request: AVAsynchronousVideoCompositionRequest,
+                         size: CGSize) -> CIImage? {
+        if let podcast = instruction.podcast {
+            return podcast.frame(at: (request.compositionTime - instruction.timeRange.start).seconds)
+        }
+        guard let source = request.sourceFrame(byTrackID: instruction.trackID) else { return nil }
+        let input = CIImage(cvPixelBuffer: source)
+        // AVFoundation's preferred transform uses top-left coordinates.
+        let orientedRect = input.extent.applying(instruction.transform).standardized
+        let flipInput = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: input.extent.height)
+        let flipOutput = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: -orientedRect.minX, ty: orientedRect.maxY)
+        let transform = flipInput.concatenating(instruction.transform).concatenating(flipOutput)
+        let oriented = input.transformed(by: transform)
+        let xScale = size.width / oriented.extent.width
+        let yScale = size.height / oriented.extent.height
+        let scale = instruction.framing == .fill ? max(xScale, yScale) : min(xScale, yScale)
+        let scaled = oriented.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        return scaled.transformed(by: CGAffineTransform(translationX: (size.width - scaled.extent.width) / 2,
+                                                        y: (size.height - scaled.extent.height) / 2))
     }
 
     private func label(_ text: String, width: CGFloat, style: SubtitleStyle) -> CIImage? {

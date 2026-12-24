@@ -9,6 +9,8 @@ struct CutApp: App {
     @StateObject private var editor = EditorModel(projectStore: .local)
     @StateObject private var connections = PublishingConnections()
     @StateObject private var recorder = RecordingController()
+    @StateObject private var voice = VoiceStudio()
+    @StateObject private var podcast = PodcastStudio()
     @ObservedObject private var shortcuts = ShortcutStore.shared
     private var showExportOptions = State<Bool>(initialValue: false)
     private var exportRequest = State<(project: UUID, jobs: [VideoExportJob], destination: PublishDestination)?>(initialValue: nil)
@@ -32,7 +34,7 @@ struct CutApp: App {
                     ProjectBrowser(editor: editor, disabled: recorder.isBusy, newProject: newProject,
                                    openProject: openProject)
                 } else {
-                    EditorView(editor: editor)
+                    EditorView(editor: editor, podcast: podcast)
                 }
             }
             .ignoresSafeArea(.container, edges: .top)
@@ -95,11 +97,23 @@ struct CutApp: App {
                 Button(recorder.phase.isPaused ? "Resume Recording" : "Pause Recording", action: recorder.togglePause)
                     .keyboardShortcut(shortcuts[.pauseRecording].keyboardShortcut)
                     .disabled(!recorder.phase.canTogglePause)
+                VoiceButton { Text("Voice") }
+                    .keyboardShortcut(shortcuts[.voice].keyboardShortcut)
+                PodcastButton(studio: podcast) { Text("Podcast") }
+                    .keyboardShortcut(shortcuts[.podcast].keyboardShortcut)
                 Button("Export…", action: showExport)
                     .keyboardShortcut(shortcuts[.export].keyboardShortcut)
                     .disabled(!editor.canExport || recorder.isBusy)
             }
         }
+
+        Window("Voice", id: "voice") { VoiceView(studio: voice, editor: editor, podcast: podcast) }
+            .defaultSize(width: 520, height: 560)
+            .defaultLaunchBehavior(.suppressed)
+
+        Window("Podcast", id: "podcast") { PodcastView(studio: podcast, editor: editor) }
+            .defaultSize(width: 680, height: 600)
+            .defaultLaunchBehavior(.suppressed)
 
         Settings { SettingsView() }
     }
@@ -124,6 +138,11 @@ struct CutApp: App {
                     .disabled(editor.busy || recorder.isBusy)
             }
             recordButton
+            VoiceButton { Image(systemName: "waveform") }
+                .buttonStyle(CutButtonStyle(iconOnly: true))
+                .focusEffectDisabled()
+                .accessibilityLabel("Voice")
+                .commandHelp(.voice)
             openButton
             exportButton
         }
@@ -215,7 +234,8 @@ struct CutApp: App {
                                         into editor: EditorModel) {
         editor.importRecording(recording, at: placement)
         NSApp.activate()
-        NSApp.windows.first { $0.canBecomeMain && !($0 is NSPanel) }?.makeKeyAndOrderFront(nil)
+        let windows = NSApp.windows.filter { $0.canBecomeMain && !($0 is NSPanel) }
+        (windows.first { $0.identifier?.rawValue.hasPrefix("editor") == true } ?? windows.first)?.makeKeyAndOrderFront(nil)
     }
 
     private var exportButton: some View {
@@ -421,6 +441,8 @@ private struct ExportOptions: View {
 
 struct EditorView: View {
     @ObservedObject var editor: EditorModel
+    let podcast: PodcastStudio
+    @Environment(\.openWindow) private var openWindow
     @ObservedObject private var shortcuts = ShortcutStore.shared
     @StateObject private var library = MusicLibraryModel()
     @FocusState private var focusedTab: EditorModel.InspectorTab?
@@ -539,10 +561,14 @@ struct EditorView: View {
                             Text("Drop a video here")
                                 .font(.system(size: 15, weight: .medium))
                                 .foregroundStyle(.white)
-                            Button("Choose File…", action: editor.choose)
-                                .commandHelp(.openVideo)
-                                .controlSize(.small)
-                                .disabled(editor.busy)
+                            HStack(spacing: 8) {
+                                Button("Choose File…", action: editor.choose)
+                                    .commandHelp(.openVideo)
+                                PodcastButton(studio: podcast) { Text("Podcast…") }
+                                    .commandHelp(.podcast, "Make a video from a voice recording")
+                            }
+                            .controlSize(.small)
+                            .disabled(editor.busy)
                         }
                     }
                     if editor.hoveringDrop {
@@ -555,7 +581,18 @@ struct EditorView: View {
             .onDrop(of: [.fileURL], isTargeted: $editor.hoveringDrop) { providers in
                 guard !editor.busy, let provider = providers.first else { return false }
                 _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                    if let url, url.isFileURL { Task { @MainActor in editor.open(url) } }
+                    guard let url, url.isFileURL else { return }
+                    Task { @MainActor in
+                        let type = UTType(filenameExtension: url.pathExtension)
+                        if type?.conforms(to: .image) == true, editor.podcast != nil {
+                            editor.setPicture(url)
+                        } else if type?.conforms(to: .audio) == true {
+                            podcast.use(url)
+                            openWindow(id: "podcast")
+                        } else {
+                            editor.open(url)
+                        }
+                    }
                 }
                 return true
             }

@@ -1,0 +1,97 @@
+import AVFoundation
+import Foundation
+
+/// Clones a macOS voice with the real engine. Install the engine from the Voice window first.
+enum VoiceTest {
+    static func run(resources: URL, video: URL, scratch: URL) async throws {
+        try require(VoiceStore.title(of: "\n  Xin chào: a/b.\nDòng hai") == "Xin chào a b", "Tên tệp lấy từ dòng đầu.")
+        try require(VoiceStore.title(of: "…") == "Voice", "Tên tệp khi văn bản không có chữ.")
+        try require(VoiceStore.title(of: String(repeating: "dài ", count: 40)).count < 48, "Tên tệp dài quá.")
+
+        guard VoiceStore.local.hasEngine else {
+            throw CutError.message("Chưa có bộ đọc giọng. Mở Cut → Voice → Download rồi chạy lại.")
+        }
+        let files = FileManager.default
+        let store = VoiceStore(support: scratch.appendingPathComponent("voice"), output: scratch.appendingPathComponent("readings"))
+        try files.createDirectory(at: store.support, withIntermediateDirectories: true)
+        try files.createSymbolicLink(at: store.engine, withDestinationURL: VoiceStore.local.engine)
+
+        let draft = try await store.prepareSample(from: scratch.appendingPathComponent("voice-sample.aiff"))
+        try require(letters(draft.words).hasPrefix("xin chào các bạn hôm nay mình sẽ chia sẻ"), "Nghe sai mẫu: \(draft.words)")
+        try require(store.voices().isEmpty, "Chưa lưu thì chưa có giọng.")
+        let voice = try store.save(draft, named: "Linh", words: draft.words)
+        try require(!files.fileExists(atPath: draft.sample.path), "Lưu xong phải dọn mẫu tạm.")
+        try require(store.voices() == [voice], "Giọng vừa tạo phải có trong danh sách.")
+        do {
+            _ = try await store.prepareSample(from: scratch.appendingPathComponent("silence.wav"))
+            throw CutError.message("Bản ghi im lặng không được tạo thành giọng.")
+        } catch { try require(error.localizedDescription.contains("too quiet"), error.localizedDescription) }
+        try require(store.voices() == [voice], "Mẫu hỏng không được để lại giọng.")
+        print("PASS  Tạo giọng từ tệp âm thanh và từ chối mẫu im lặng")
+
+        setenv("CUT_VOICE_SEED", "3", 1)
+        let text = "Hôm nay trời đẹp. Tôi đang lập kế hoạch."
+        let mp3 = try await store.read(text, with: voice, format: .mp3) { _ in }
+        let numbers = "Giá là 499.000đ, bắt đầu lúc 8 giờ ngày 24/12."
+        let wav = try await store.read(numbers, with: voice, format: .wav) { _ in }
+        try require(mp3.lastPathComponent == "Hôm nay trời đẹp. Tôi đang lập kế hoạch.mp3", mp3.lastPathComponent)
+        try require(Set(store.readings()) == [mp3, wav], "Danh sách phải có cả hai tệp.")
+        let heard = try await transcribe(mp3, resources: resources, scratch: scratch)
+        try require(letters(heard) == "hôm nay trời đẹp tôi đang lập kế hoạch", "Đọc sai: \(heard)")
+        let price = try await transcribe(wav, resources: resources, scratch: scratch)
+        let digits = price.filter(\.isNumber)
+        try require(digits.contains("499") && digits.hasSuffix("2412"),
+                    "Đọc sai số: \(price)")
+        print("PASS  Đọc đúng 9/9 từ trong tệp MP3, đọc đúng giá và ngày trong tệp WAV")
+
+        let long = Task {
+            try await store.read(String(repeating: text + "\n\n", count: 30), with: voice, format: .wav) { _ in }
+        }
+        try await Task.sleep(for: .seconds(2))
+        let start = Date.now
+        long.cancel()
+        do {
+            _ = try await long.value
+            throw CutError.message("Việc đọc phải dừng khi bấm hủy.")
+        } catch is CancellationError {}
+        try require(Date.now.timeIntervalSince(start) < 2, "Hủy mất quá lâu.")
+        try require(try files.contentsOfDirectory(atPath: store.output.path).count == 2, "Hủy phải xóa tệp dở dang.")
+        print("PASS  Hủy giữa chừng dừng ngay và không để lại tệp dở dang")
+
+        try await addToTimeline(wav, video: video)
+        print("PASS  Đặt giọng đọc vào chỗ trống trên timeline")
+    }
+
+    @MainActor
+    private static func addToTimeline(_ file: URL, video: URL) async throws {
+        let editor = EditorModel()
+        editor.open(video, autoCaptions: false)
+        for _ in 0..<300 where editor.busy || editor.duration <= 0 { try await Task.sleep(for: .milliseconds(20)) }
+        try await editor.addVoice(file)
+        try require(editor.musicClips.count == 1 && editor.musicClips[0].volume == 1, "Cần một đoạn giọng ở âm lượng đủ.")
+        try await editor.addVoice(file)
+        let clips = editor.musicClips.sorted { $0.start < $1.start }
+        try require(clips.count == 2 && clips[1].start >= clips[0].end - 0.001, "Hai đoạn giọng không được đè nhau.")
+        editor.undo()
+        try require(editor.musicClips.count == 1, "Hoàn tác phải bỏ đoạn vừa thêm.")
+    }
+
+    private static func transcribe(_ file: URL, resources: URL, scratch: URL) async throws -> String {
+        let output = scratch.appendingPathComponent("heard-\(file.pathExtension)")
+        let whisper = resources.deletingLastPathComponent().appendingPathComponent("Helpers/whisper-cli")
+        try await VoiceProcess.run(whisper, [
+            "-m", resources.appendingPathComponent("ggml-large-v3-turbo-q5_0.bin").path,
+            "-l", "vi", "-nt", "-np", "-otxt", "-of", output.path, "-f", file.path,
+        ]) { _ in }
+        return try String(contentsOf: output.appendingPathExtension("txt"), encoding: .utf8)
+    }
+
+    private static func letters(_ text: String) -> String {
+        text.precomposedStringWithCanonicalMapping.lowercased()
+            .components(separatedBy: CharacterSet.letters.inverted).filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    private static func require(_ condition: @autoclosure () throws -> Bool, _ message: String) throws {
+        guard try condition() else { throw CutError.message(message) }
+    }
+}

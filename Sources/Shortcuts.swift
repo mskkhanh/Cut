@@ -38,7 +38,7 @@ struct Shortcut: Codable, Hashable {
 }
 
 enum CutCommand: String, CaseIterable, Identifiable {
-    case newProject, projects, openVideo, export, recorder, pauseRecording
+    case newProject, projects, openVideo, export, recorder, pauseRecording, voice, podcast
     case play, split, delete, trimPauses, zoomFit
     case videoTab, audioTab, captionsTab, filtersTab, presetsTab
     case fullHD, hd, square, portrait, landscape, original, fill, fit
@@ -53,7 +53,7 @@ enum CutCommand: String, CaseIterable, Identifiable {
 
     var group: Group {
         switch self {
-        case .newProject, .projects, .openVideo, .export, .recorder, .pauseRecording: .app
+        case .newProject, .projects, .openVideo, .export, .recorder, .pauseRecording, .voice, .podcast: .app
         case .recordScreen, .recordApp, .recordWebcam, .recordBoth, .record, .microphone, .systemAudio,
              .area, .recordings: .toolbar
         default: .editor
@@ -68,6 +68,8 @@ enum CutCommand: String, CaseIterable, Identifiable {
         case .export: ("Export as MP4", Shortcut("e", .command))
         case .recorder: ("Recording Toolbar / Stop", Shortcut("5", .command))
         case .pauseRecording: ("Pause or Resume Recording", Shortcut("5", [.command, .option]))
+        case .voice: ("Voice", Shortcut("6", .command))
+        case .podcast: ("Podcast", Shortcut("7", .command))
         case .play: ("Play or Pause", Shortcut(" "))
         case .split: ("Split", Shortcut("c"))
         case .delete: ("Delete Clip", Shortcut("d"))

@@ -68,6 +68,7 @@ final class EditorModel: ObservableObject {
     private var openedLandscapeRecording = false
     private var openedOriginalRecording = false
     @Published private var edits = EditState()
+    @Published private(set) var podcast: PodcastScene?
     @Published private var soundtrackPreview: SoundtrackPreview?
     private var undoStack: [UndoEntry] = []
     private var redoStack: [UndoEntry] = []
@@ -119,6 +120,7 @@ final class EditorModel: ObservableObject {
         case video(VideoSegment)
         case recording(UUID)
         case music(UUID)
+        case voice, picture
     }
 
     struct RecordingPlacement {
@@ -138,6 +140,7 @@ final class EditorModel: ObservableObject {
     }
 
     private struct EditState {
+        var picture: PodcastPicture?
         var video = VideoEdits()
         var placements: [VideoPlacement] = []
         var recordings: [RecordedClip] = []
@@ -171,7 +174,7 @@ final class EditorModel: ObservableObject {
     var canPlay: Bool { !busy && (duration > 0 || !stagedRecordings.isEmpty) }
     var outputSizes: [OutputSize] {
         let standard = OutputSize.allCases.filter {
-            $0 != .original && ($0 != .landscape || openedLandscapeRecording || size == .landscape)
+            $0 != .original && ($0 != .landscape || openedLandscapeRecording || podcast != nil || size == .landscape)
         }
         return openedOriginalRecording || size == .original ? [.original] + standard : standard
     }
@@ -211,6 +214,7 @@ final class EditorModel: ObservableObject {
             insertedIDs.contains($0.id) && $0.source.audio != nil && !transcribedRecordings.contains($0.id)
         }
     }
+    var podcastPicture: PodcastPicture? { edits.picture }
     var musicClips: [MusicClip] { edits.music.filter { $0.visible(in: duration) != nil } }
     var selectedMusicClip: MusicClip? {
         guard case .music(let id) = selection else { return nil }
@@ -267,14 +271,16 @@ final class EditorModel: ObservableObject {
         open(url)
     }
 
-    func open(_ url: URL, size: OutputSize? = nil, framing: Framing? = nil, autoCaptions: Bool = true) {
+    func open(_ url: URL, size: OutputSize? = nil, framing: Framing? = nil, autoCaptions: Bool = true,
+              podcast draft: PodcastDraft? = nil) {
         guard !busy, flushProject(force: !showsProjects), let resources = Bundle.main.resourceURL else { return }
         busy = true
         error = nil
         status = "Opening video…"
         Task { [self] in
             do {
-                let (video, project) = try await prepareProjectVideo(url)
+                let (video, project) = try await prepareProjectVideo(url, folder: draft == nil ? nil : .moviesDirectory)
+                let scene = try await preparePodcast(draft, video: video, project: project)
                 guard flushProject() else {
                     busy = false
                     status = ""
@@ -283,6 +289,8 @@ final class EditorModel: ObservableObject {
                 resetProjectEditor()
                 managedProject = project
                 source = video
+                podcast = scene?.0
+                edits.picture = scene?.1
                 settingPresetOptions = true
                 let requestedSize = size ?? (RecordingFiles.isScreenRecording(url) ? .original : nil)
                 openedLandscapeRecording = requestedSize == .landscape
@@ -614,6 +622,8 @@ final class EditorModel: ObservableObject {
             if case .video(let segment) = selection, !updated.clips.contains(where: { $0.segment == segment }) { selection = nil }
             if case .recording(let id) = selection, !stagedRecordings.contains(where: { $0.id == id }) { selection = nil }
             if case .music(let id) = selection, !musicClips.contains(where: { $0.id == id }) { selection = nil }
+            if selection == .picture, edits.picture == nil { selection = nil }
+            if selection == .voice, !hasVoice { selection = nil }
             if !resetPosition, let clip = previewedRecording, stagedRecordings.contains(where: { $0.id == clip.id }) {
                 return true
             }
@@ -657,7 +667,8 @@ final class EditorModel: ObservableObject {
         let music = audition.map { MusicClip.fill($0, duration: timeline.duration) } ?? state.music
         return try VideoEdit(source: source, timeline: timeline, captions: captionsApplied ? captions : [],
                              size: size, framing: framing, music: music,
-                             captionStyle: captionStyle, filter: state.filter, recordings: recordingSources(state))
+                             captionStyle: captionStyle, filter: state.filter, recordings: recordingSources(state),
+                             podcast: podcast, picture: state.picture)
     }
 
     func setSelectedMusicVolume(_ volume: Double) {
@@ -859,6 +870,11 @@ final class EditorModel: ObservableObject {
             next.recordings.removeAll { $0.id == id }
         case .music(let id):
             next.music.removeAll { $0.id == id }
+        case .voice:
+            guard let source else { return }
+            next.video.deletions.append(source.bounds)
+        case .picture:
+            next.picture = nil
         }
         if commit(next) { self.selection = nil }
     }
@@ -916,6 +932,132 @@ final class EditorModel: ObservableObject {
             throw CutError.message(reason)
         }
         select(.music(first.id))
+    }
+
+    /// Puts a voice recording on the music track, in the free space closest to the playhead.
+    func addVoice(_ file: URL) async throws {
+        let project = projectID
+        guard !busy, duration > 0 else { return }
+        let song = LibrarySong(title: file.deletingPathExtension().lastPathComponent, artist: "", style: "Voice",
+                               source: nil, license: nil, url: file)
+        let voice = try await MusicSource(song: song, preserveForEditing: true)
+        guard !busy, projectID == project, duration > 0 else { return }
+        let clip = MusicClip(music: voice, start: currentTime, length: voice.duration, volume: 1)
+        guard let placed = clip.moved(near: currentTime, in: duration, on: edits.music) else {
+            throw CutError.message("There is no free space on the music track. Move or delete some music, then try again.")
+        }
+        var next = edits
+        next.music.append(placed)
+        guard commit(next) else {
+            let reason = error ?? "Could not add the voice to the timeline."
+            error = nil
+            throw CutError.message(reason)
+        }
+        select(.music(placed.id))
+    }
+
+    /// The voice of a podcast is the sound of its main video.
+    var hasVoice: Bool { podcast != nil && timeline?.clips.contains { $0.recordingID == nil } == true }
+
+    func choosePicture() {
+        guard !busy, podcast != nil else { return }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image]
+        panel.prompt = "Add Picture"
+        if panel.runModal() == .OK, let file = panel.url { setPicture(file) }
+    }
+
+    /// Puts a picture behind the avatar for the whole podcast.
+    func setPicture(_ file: URL) {
+        guard !busy, podcast != nil else { return }
+        do {
+            var next = edits
+            next.picture = try makePicture(file, project: managedProject)
+            if commit(next, pausingPlayback: false) { selection = .picture }
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func makePicture(_ file: URL, project: ManagedProject?) throws -> PodcastPicture {
+        guard let image = PodcastArt.load(file) else { throw CutError.message("Cut could not open this picture.") }
+        let media = try project.flatMap { project in try projectStore?.copyMedia(file, into: project.id) }
+        return PodcastPicture(title: file.deletingPathExtension().lastPathComponent, image: image, media: media)
+    }
+
+    func chooseVoice() {
+        guard !busy, podcast != nil else { return }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.audio]
+        panel.prompt = "Use Voice"
+        panel.directoryURL = VoiceStore.local.output
+        if panel.runModal() == .OK, let file = panel.url { replaceVoice(with: file) }
+    }
+
+    /// Starts again with another recording. The avatar, picture, music and settings stay.
+    func replaceVoice(with file: URL) {
+        guard !busy, let old = podcast, let resources = Bundle.main.resourceURL else { return }
+        stopMusicPreview()
+        pause()
+        busy = true
+        status = "Preparing voice…"
+        Task { [self] in
+            defer {
+                status = ""
+                busy = false
+            }
+            do {
+                let recorded = try await PodcastDraft.makeVideo(audio: file, size: size) { _ in }
+                let video: SourceVideo
+                if let projectStore, let project = managedProject {
+                    defer { try? FileManager.default.removeItem(at: recorded.deletingLastPathComponent()) }
+                    let media = try await projectStore.importMedia(recorded, into: project.id)
+                    video = try await SourceVideo(url: projectStore.mediaURL(media, in: project.id))
+                    managedProject = ManagedProject(id: project.id, name: project.name, primary: media,
+                                                    sourceDirectory: project.sourceDirectory)
+                } else {
+                    video = try await SourceVideo(url: recorded)
+                }
+                let wave = try await Task.detached { try await PodcastWave(audio: video.url) }.value
+                captionTask?.cancel()
+                recordingCaptionTask?.cancel()
+                thumbnailTask?.cancel()
+                recordingCaptionPreparation = .idle
+                captionJobID = UUID()
+                podcast = PodcastScene(voice: file.deletingPathExtension().lastPathComponent, avatar: old.avatar,
+                                       avatarMedia: old.avatarMedia, wave: wave)
+                source = video
+                edits.video = VideoEdits()
+                edits.placements = []
+                edits.pauseThreshold = nil
+                undoStack = []
+                redoStack = []
+                exportedFiles = []
+                selection = nil
+                detectedSpeech = nil
+                requestedPauseThreshold = nil
+                pauseCutError = nil
+                captions.removeAll { $0.recordingID == nil }
+                refresh(resetPosition: true)
+                scheduleProjectSave()
+                preparePrimaryThumbnails(video)
+                startPrimaryCaptions(for: video, resources: resources)
+            } catch {
+                self.error = "Could not use this voice. \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func preparePodcast(_ draft: PodcastDraft?, video: SourceVideo,
+                                project: ManagedProject?) async throws -> (PodcastScene, PodcastPicture?)? {
+        guard let draft else { return nil }
+        let wave = try await Task.detached { try await PodcastWave(audio: video.url) }.value
+        let media = try project.flatMap { project in
+            try draft.avatar.flatMap { try projectStore?.copyMedia($0, into: project.id) }
+        }
+        let picture = try draft.picture.map { try makePicture($0, project: project) }
+        if project != nil { try? FileManager.default.removeItem(at: draft.video.deletingLastPathComponent()) }
+        return (PodcastScene(voice: draft.voice, avatar: draft.avatar.flatMap(PodcastArt.loadAvatar), avatarMedia: media, wave: wave), picture)
     }
 
     func previewMusicMove(_ clip: MusicClip, near position: Double) -> MusicClip {
@@ -1080,7 +1222,8 @@ final class EditorModel: ObservableObject {
                 do {
                     let edit = try VideoEdit(source: source, timeline: timeline, captions: exportCaptions,
                                              size: job.size, framing: exportFraming, music: state.music,
-                                             captionStyle: exportStyle, filter: state.filter, recordings: recordingSources(state))
+                                             captionStyle: exportStyle, filter: state.filter, recordings: recordingSources(state),
+                                             podcast: podcast, picture: state.picture)
                     try await edit.export(to: job.url, replaceExisting: false) { [weak self] fraction in
                         let progress = (Double(index) + fraction) / Double(jobs.count)
                         await self?.reportExport(progress, for: exportID)
@@ -1190,8 +1333,21 @@ extension EditorModel {
                     music.append(MusicClip(id: saved.id, music: audio, start: saved.start,
                                            length: saved.length, volume: saved.volume))
                 }
+                var scene: PodcastScene?
+                var picture: PodcastPicture?
+                if let saved = snapshot.podcast {
+                    let wave = try await Task.detached { try await PodcastWave(audio: video.url) }.value
+                    let avatar = try saved.avatar.flatMap { PodcastArt.loadAvatar(try projectStore.mediaURL($0, in: id)) }
+                    scene = PodcastScene(voice: saved.voice, avatar: avatar, avatarMedia: saved.avatar, wave: wave)
+                    picture = try saved.picture.flatMap { media in
+                        PodcastArt.load(try projectStore.mediaURL(media, in: id)).map {
+                            PodcastPicture(title: saved.pictureTitle ?? "Picture", image: $0, media: media)
+                        }
+                    }
+                }
                 guard flushProject() else { return }
                 resetProjectEditor()
+                podcast = scene
                 managedProject = ManagedProject(id: id, name: snapshot.name, primary: snapshot.primary,
                                                 sourceDirectory: snapshot.sourceDirectory)
                 projectMusic = audioMedia
@@ -1212,7 +1368,7 @@ extension EditorModel {
                 timelineZoom = Self.limitedTimelineZoom(snapshot.timelineZoom)
                 lastExportFolder = snapshot.exportFolder
                 inspectorTab = .video
-                edits = EditState(video: snapshot.video, placements: snapshot.placements, recordings: recordings,
+                edits = EditState(picture: picture, video: snapshot.video, placements: snapshot.placements, recordings: recordings,
                                   music: music, pauseThreshold: snapshot.appliedPauseThreshold,
                                   filter: snapshot.settings.filter)
                 guard refresh(resetPosition: true) else { return }
@@ -1244,6 +1400,7 @@ extension EditorModel {
         projectMusic.removeAll()
         player.replaceCurrentItem(with: nil)
         source = nil
+        podcast = nil
         timelineItem = nil
         musicPlayback = nil
         previewedRecording = nil
@@ -1277,17 +1434,28 @@ extension EditorModel {
         status = ""
     }
 
-    private func prepareProjectVideo(_ url: URL) async throws -> (SourceVideo, ManagedProject?) {
+    private func prepareProjectVideo(_ url: URL, folder: URL? = nil) async throws -> (SourceVideo, ManagedProject?) {
         let input = try await SourceVideo(url: url)
         guard let projectStore else { return (input, nil) }
         let id = UUID()
         let primary = try await projectStore.importMedia(url, into: id)
         let project = ManagedProject(id: id, name: url.deletingPathExtension().lastPathComponent, primary: primary,
-                                     sourceDirectory: url.deletingLastPathComponent())
+                                     sourceDirectory: folder ?? url.deletingLastPathComponent())
         return (try await SourceVideo(url: projectStore.mediaURL(primary, in: id)), project)
     }
 
     private func preparePrimaryThumbnails(_ video: SourceVideo) {
+        if let podcast {
+            thumbnailTask = Task(priority: .utility) { [weak self] in
+                let images = await Task.detached { podcast.thumbnails() }.value
+                guard !Task.isCancelled, let self else { return }
+                thumbnails = images
+                if let project = managedProject?.id, let image = images.dropFirst(images.count / 2).first?.image {
+                    projectStore?.writeThumbnail(image, for: project, replacing: true)
+                }
+            }
+            return
+        }
         if let project = managedProject?.id, let projectStore, !projectStore.hasThumbnail(for: project) {
             Task(priority: .utility) { [weak self] in
                 guard let image = await video.makeProjectThumbnail() else { return }
@@ -1348,7 +1516,9 @@ extension EditorModel {
                 settings: presetSettings, appliedPauseThreshold: edits.pauseThreshold, speech: detectedSpeech,
                 captions: captions, primaryCaptionReady: primaryReady, transcribedRecordings: transcribedRecordings,
                 originalRecording: openedOriginalRecording, landscapeRecording: openedLandscapeRecording,
-                timelineZoom: timelineZoom, playhead: currentTime, exportFolder: lastExportFolder
+                timelineZoom: timelineZoom, playhead: currentTime, exportFolder: lastExportFolder,
+                podcast: podcast.map { .init(voice: $0.voice, avatar: $0.avatarMedia, picture: edits.picture?.media,
+                                             pictureTitle: edits.picture?.title) }
             ))
             projectDirty = false
             return true

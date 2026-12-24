@@ -4,6 +4,7 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 app="$root/Cut.app"
 resources="$app/Contents/Resources"
 scratch="$(mktemp -d "${CUT_TEST_DIR:-${TMPDIR:-/tmp}}/cut-test.XXXXXX")"
+scratch="$(cd "$scratch" && pwd -P)"  # /tmp is a link, and the tests compare whole paths.
 trap 'if [[ "${CUT_KEEP_TEST_FILES:-0}" != 1 ]]; then rm -rf "$scratch"; else echo "$scratch"; fi' EXIT
 codesign --verify --deep --strict "$app"
 echo "PASS  Chữ ký và cấu trúc Cut.app"
@@ -39,13 +40,25 @@ ffmpeg -hide_banner -loglevel error -y \
     -stream_loop 2 -i "$scratch/no-audio-unrotated.mp4" -i "$scratch/source-tone.mp4" \
     -map 0:v -map 1:a -c copy -shortest "$scratch/recorded-webcam.mov"
 
+say -v Linh -o "$scratch/voice-sample.aiff" \
+    'Xin chào các bạn. Hôm nay mình sẽ chia sẻ một cách làm việc đơn giản, giúp mình tập trung hơn mỗi ngày.'
+ffmpeg -hide_banner -loglevel error -y -f lavfi -i 'anoisesrc=amplitude=0.001:d=6:r=48000' "$scratch/silence.wav"
+
+# Silence with two tones, from 1.0 to 1.5 s and from 2.2 to 2.5 s, without clicks at the ends.
+ffmpeg -hide_banner -loglevel error -y -f lavfi -i 'sine=frequency=440:sample_rate=48000:duration=3' \
+    -af "asetnsamples=48,volume='clip(min(t-1,1.5-t)*50,0,1)+clip(min(t-2.2,2.5-t)*50,0,1)':eval=frame:precision=float" "$scratch/tones.mp3"
+
 xcrun swiftc -O -swift-version 5 -target arm64-apple-macosx15.0 \
     -module-cache-path "${CUT_TEST_MODULE_CACHE:-$scratch/swift-cache}" -enable-bare-slash-regex \
-    "$root"/Sources/{Timeline,Proofreading,Media,Music,Analyzer,Rendering,Presets,Projects,Publishing,YouTubeOAuth,RecordingFiles,RecordingCapture,AppRecording,AppWindows,AreaPicker,RecordingPreferences,Shortcuts,RecordingPanelGeometry,EditorModel}.swift \
-    "$root"/Tests/{SelfTest,PublishingTest,RecordingTest}.swift -o "$scratch/SelfTest"
+    "$root"/Sources/{Timeline,Proofreading,Media,Music,Analyzer,Rendering,Presets,Projects,Publishing,YouTubeOAuth,RecordingFiles,RecordingCapture,AppRecording,AppWindows,AreaPicker,RecordingPreferences,Shortcuts,RecordingPanelGeometry,EditorModel,Voice,Podcast}.swift \
+    "$root"/Tests/{SelfTest,PublishingTest,RecordingTest,VoiceTest,PodcastTest}.swift -o "$scratch/SelfTest"
 CUT_TEST_PART=recording "$scratch/SelfTest" "$resources" "$scratch/fixture.mp4" "$scratch/source-no-audio.mp4" "$scratch" "$@" &
 recording=$!
+CUT_VOICE_PACKAGE="$resources/Voice" CUT_TEST_PART=voice \
+    "$scratch/SelfTest" "$resources" "$scratch/fixture.mp4" "$scratch/source-no-audio.mp4" "$scratch" "$@" &
+voice=$!
 status=0
 CUT_TEST_PART=editing "$scratch/SelfTest" "$resources" "$scratch/fixture.mp4" "$scratch/source-no-audio.mp4" "$scratch" "$@" || status=1
 wait "$recording" || status=1
+wait "$voice" || status=1
 exit "$status"

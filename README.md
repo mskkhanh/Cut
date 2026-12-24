@@ -50,8 +50,30 @@ Bấm chuột phải vào một bài và chọn **Remove from Library** để b�
 
 Hãy báo cho người tham gia trước khi ghi cuộc gọi.
 
+## Giọng nói
+
+- Bấm biểu tượng sóng âm hoặc **⌘6** để mở **Voice**. Lần đầu, bấm **Download** để tải bộ đọc giọng (khoảng 3,3 GB, chiếm khoảng 3,8 GB trên máy). Sau đó Cut đọc hoàn toàn trên máy, không gửi giọng hay văn bản đi đâu.
+- Bấm **Record** rồi đọc đoạn mẫu, hoặc chọn **Choose File…** để lấy giọng từ tệp âm thanh hay video. Cut dùng tối đa 20 giây, tự chọn đoạn có nhiều lời nhất, giảm tiếng ồn nền rồi ghi lại lời. Sửa những chữ Cut nghe sai, rồi bấm **Save Voice**.
+- Dán văn bản rồi bấm **Create Audio** hoặc **⌘↩**. Tệp MP3 hoặc WAV nằm trong `~/Movies/Cut Voice`. Bấm phát để nghe và kéo thanh thời gian để tua, bấm thùng rác để bỏ tệp vào Thùng rác. Khi đang dựng video, bấm dấu cộng để đặt giọng đọc vào chỗ trống gần vạch phát trên track nhạc.
+- Trong lúc đọc, Cut cần khoảng 4,5 GB RAM và trả lại ngay khi xong. Máy 8 GB nên đóng bớt ứng dụng nặng.
+- Chỉ tạo giọng của chính bạn hoặc của người đã đồng ý.
+
+Bộ đọc dùng [VoxCPM2](https://github.com/OpenBMB/VoxCPM) ([bản 8-bit](https://huggingface.co/mlx-community/VoxCPM2-8bit), giấy phép Apache-2.0) chạy trên GPU của máy bằng [mlx-audio](https://github.com/Blaizzy/mlx-audio). `Resources/Voice/setup.sh` ghim phiên bản và kiểm tra SHA-256 của mọi tệp tải về.
+
+## Podcast
+
+- Trong **Voice**, bấm biểu tượng người đang nói ở một bản đọc. Hoặc bấm **⌘7**, hay thả một tệp âm thanh vào khung xem trước.
+- Bấm hoặc thả ảnh vào **Avatar** và **Picture**. Cut tìm khuôn mặt, cắt avatar thành hình tròn ở góc phải dưới và dùng Picture làm nền. Hai ảnh được giữ lại cho lần sau.
+- Sóng quanh avatar vẽ từ chính âm thanh: vạch thấp ở dưới là giọng trầm, càng lên trên càng cao. Bấm phát để xem trước.
+- Chọn cỡ 16:9 cho YouTube (1920 × 1080, mặc định), 9:16 cho Shorts, TikTok và Reels, 1:1 hoặc 4:5, rồi bấm **Create Video** hoặc **⌘↩** để mở trên timeline.
+- Timeline của podcast có thêm track hình nền và track giọng đọc. Bấm track trống để chọn tệp, hoặc thả tệp vào. Bấm một mục rồi nhấn **D** hay **Delete** để xóa. Thay giọng thì sóng và phụ đề được làm lại, còn hình và nhạc giữ nguyên.
+- Thêm phụ đề, nhạc rồi bấm **Export** để xuất MP4.
+
 ## Tiêu chuẩn kiểm thử
 
+- Tạo video podcast từ hai tiếng bíp có mốc biết trước. Vạch sóng trong MP4 phải bật và tắt đúng lúc với âm thanh của MP4, lệch không quá 2 khung hình, kể cả sau khi cắt đoạn đầu.
+- Thêm, xóa, hoàn tác và thay hình nền, giọng đọc của podcast, rồi mở lại dự án đã lưu.
+- Tạo giọng từ mẫu của macOS, đọc ra MP3 và WAV rồi nhận dạng lại đúng từng từ, giá tiền và ngày. Bài thử này cần bộ đọc giọng đã tải trong cửa sổ **Voice**.
 - Chia ở vạch phát, xóa đoạn giữa, giữ mốc phụ đề ở các đoạn còn lại và kiểm tra tín hiệu nhạc nền xuất hiện đúng vị trí cùng âm thanh gốc trong MP4.
 - Đối chiếu đúng từng từ và dấu trên clip có 18 từ biết trước. Phần lời đối chiếu nằm trong bài kiểm thử, tách khỏi phần nhận dạng.
 - Bỏ được một khoảng tiếng nền dài giữa hai cụm lời. Giữ đủ các từ ở hai bên điểm cắt và đồng bộ mốc phụ đề theo thời lượng mới.
