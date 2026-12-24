@@ -40,6 +40,16 @@ Chọn **YouTube Audio Library** trong chỉ mục nhạc, rồi bấm **Open St
 
 Bấm chuột phải vào một bài và chọn **Remove from Library** để bỏ bài khỏi danh sách và chuyển bản lưu trong Cut vào Thùng rác. Bản dựng đang mở dùng bản sao tạm của những bài đã chèn.
 
+## Ghi hình
+
+- Bấm nút ghi hoặc **⌘5** để mở thanh ghi. Cửa sổ Cut ẩn đi trong lúc ghi và hiện lại khi có bản ghi.
+- **Screen** ghi cả màn hình, **App** ghi một ứng dụng, **Webcam** ghi webcam, **Both** ghi màn hình kèm webcam.
+- Trong **App**, chọn ứng dụng như Zalo hoặc WhatsApp. Kéo trên cửa sổ để chọn vùng, hoặc bấm một lần để ghi cả ứng dụng. Khung ghi bám theo cửa sổ khi cửa sổ di chuyển. Khi ghi cả ứng dụng, cửa sổ cuộc gọi mở sau cũng được ghi.
+- **Microphone** ghi tiếng của bạn. **System Audio** ghi mọi âm thanh máy đang phát, gồm tiếng người bên kia, cả khi đeo tai nghe. Tiếng từ ứng dụng khác cũng có trong bản ghi, nên tắt nhạc và thông báo khi cần.
+- Mở **Settings** bằng **⌘,** để đổi phím tắt, kích thước tối đa, tốc độ khung hình và cách ghi.
+
+Hãy báo cho người tham gia trước khi ghi cuộc gọi.
+
 ## Tiêu chuẩn kiểm thử
 
 - Chia ở vạch phát, xóa đoạn giữa, giữ mốc phụ đề ở các đoạn còn lại và kiểm tra tín hiệu nhạc nền xuất hiện đúng vị trí cùng âm thanh gốc trong MP4.

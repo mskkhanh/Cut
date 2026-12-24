@@ -3,12 +3,13 @@ import Foundation
 
 enum RecordingMode: String, CaseIterable, Identifiable {
     case screen = "Screen"
+    case app = "App"
     case webcam = "Webcam"
     case screenWithWebcam = "Screen + Webcam"
 
     var id: Self { self }
     var includesScreen: Bool { self != .webcam }
-    var includesWebcam: Bool { self != .screen }
+    var includesWebcam: Bool { self == .webcam || self == .screenWithWebcam }
 }
 
 struct RecordingResult {
@@ -84,6 +85,8 @@ enum RecordingFiles {
     }
 
     private static func combine(_ clips: [(SourceVideo, [AVAssetTrack])], at url: URL) async throws {
+        var mixedSound: URL?
+        defer { if let mixedSound { try? FileManager.default.removeItem(at: mixedSound) } }
         let composition = AVMutableComposition()
         guard let first = clips.first?.0,
               let picture = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else {
@@ -120,14 +123,38 @@ enum RecordingFiles {
             destination = destination + range.duration
         }
 
-        guard let export = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality),
+        // Mix the sound on its own, then join it to the picture that is already encoded.
+        // Encoding the picture again would take minutes for a long call and lose quality.
+        if !levels.isEmpty {
+            let sound = AVMutableComposition()
+            let mix = AVMutableAudioMix()
+            mix.inputParameters = try audioTracks.compactMap { track in
+                guard let level = levels[track.trackID],
+                      let copy = sound.addMutableTrack(withMediaType: .audio, preferredTrackID: track.trackID) else { return nil }
+                try copy.insertTimeRange(track.timeRange, of: track, at: track.timeRange.start)
+                level.trackID = copy.trackID
+                return level
+            }
+            guard let export = AVAssetExportSession(asset: sound, presetName: AVAssetExportPresetAppleM4A) else {
+                throw CutError.message("Could not mix the recording's sound.")
+            }
+            export.audioMix = mix
+            let mixed = url.deletingLastPathComponent().appendingPathComponent(".cut-mix-\(UUID().uuidString).m4a")
+            mixedSound = mixed
+            try await export.export(to: mixed, as: .m4a)
+            for track in audioTracks { composition.removeTrack(track) }
+            let asset = AVURLAsset(url: mixed)
+            guard let input = try await asset.loadTracks(withMediaType: .audio).first,
+                  let track = composition.addMutableTrack(withMediaType: .audio,
+                                                          preferredTrackID: kCMPersistentTrackID_Invalid) else {
+                throw CutError.message("Could not mix the recording's sound.")
+            }
+            let range = try await input.load(.timeRange)
+            try track.insertTimeRange(range.intersection(CMTimeRange(start: .zero, duration: destination)), of: input, at: .zero)
+        }
+        guard let export = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough),
               export.supportedFileTypes.contains(.mp4) else {
             throw CutError.message("Could not combine the screen recording.")
-        }
-        let mix = AVMutableAudioMix()
-        if !levels.isEmpty {
-            mix.inputParameters = Array(levels.values)
-            export.audioMix = mix
         }
         let staged = url.deletingLastPathComponent().appendingPathComponent(".cut-mix-\(UUID().uuidString).mp4")
         defer { try? FileManager.default.removeItem(at: staged) }

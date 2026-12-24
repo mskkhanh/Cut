@@ -5,6 +5,9 @@ import Foundation
 enum RecordingTest {
     static func run(scratch: URL) async throws {
         try verifyPanelPlacement()
+        try verifyAppScenes()
+        try await verifyShortcuts()
+        try await verifyAppMovie(scratch: scratch)
         try require(RecordingMode.screen.includesScreen && !RecordingMode.screen.includesWebcam
                     && !RecordingMode.webcam.includesScreen && RecordingMode.webcam.includesWebcam
                     && RecordingMode.screenWithWebcam.includesScreen && RecordingMode.screenWithWebcam.includesWebcam,
@@ -399,6 +402,135 @@ enum RecordingTest {
             try await Task.sleep(for: .milliseconds(20))
         }
         throw CutError.message("The editor import timed out.")
+    }
+
+    private static func verifyAppScenes() throws {
+        let display = CGRect(x: -1000, y: 0, width: 1000, height: 800)
+        let displays: [(id: CGDirectDisplayID, frame: CGRect)] = [(1, CGRect(x: 0, y: 0, width: 1400, height: 900)), (2, display)]
+        let chat = AppWindow(id: 10, process: 5, frame: CGRect(x: -900, y: 100, width: 400, height: 300))
+        let moved = AppWindow(id: 10, process: 5, frame: CGRect(x: 300, y: 50, width: 400, height: 300))
+        let call = AppWindow(id: 11, process: 6, frame: CGRect(x: -450, y: 50, width: 600, height: 300))
+        let area = AppArea(window: 10, unit: CGRect(x: 0.5, y: 0, width: 0.5, height: 0.5))
+        func scene(_ windows: [AppWindow], _ area: AppArea? = nil) -> AppScene? {
+            AppScene(windows: windows, area: area, displays: displays)
+        }
+        try require(scene([chat]) == scene([moved]) && scene([chat])?.area == CGRect(x: 0, y: 0, width: 400, height: 300),
+                    "A single window must be captured by itself, so that moving it changes nothing.")
+        try require(scene([chat, call])?.source == .display(2, [5, 6])
+                    && scene([chat, call])?.area == CGRect(x: 100, y: 50, width: 900, height: 350),
+                    "A chat window and its call window must both fit in the picture, clipped to their display.")
+        try require(scene([chat, call], area) == scene([moved], area)
+                    && scene([chat], area)?.area == CGRect(x: 200, y: 0, width: 200, height: 150),
+                    "A selected area must stay with its window.")
+        try require(scene([call], area) == scene([call]) && scene([], area) == nil,
+                    "The whole app must be recorded when the window with the selected area closes.")
+        func helper(_ id: String, _ name: String, _ path: String?) -> Bool {
+            AppWindow.isHelper(identifier: id, name: name, path: path, ofIdentifier: "com.vng.zalo", name: "Zalo",
+                               path: "/Applications/Zalo.app")
+        }
+        try require(helper("x", "x", "/Applications/Zalo.app/Contents/Call.app") && helper("com.vng.zalo.call", "x", nil)
+                    && helper("com.vng.ZaloCall", "Zalo Call", nil) && !helper("com.vng.other", "Other", nil)
+                    && !helper("net.whatsapp.WhatsApp", "WhatsApp", "/Applications/WhatsApp.app"),
+                    "Only the app's own call helpers may join the recording.")
+        let size = CGSize(width: 400, height: 200)
+        try require(AreaPicker.unit(from: CGPoint(x: 300, y: 150), to: CGPoint(x: 100, y: 50), in: size)
+                        == CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5)
+                    && AreaPicker.unit(from: CGPoint(x: 9, y: 9), to: CGPoint(x: 12, y: 9), in: size) == nil,
+                    "A drag in any direction must select an area, and a click must select the whole app.")
+        print("PASS  App windows, call helpers and selected areas")
+    }
+
+    @MainActor
+    private static func verifyShortcuts() throws {
+        for command in CutCommand.allCases {
+            let conflict = ShortcutStore(defaults: UserDefaults(suiteName: "cut-test-empty")!)
+                .conflict(command.defaultShortcut, for: command)
+            try require(conflict == nil, "The default shortcut for \(command) is also used by \(conflict?.rawValue ?? "").")
+        }
+        let suite = "cut-test-\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else { throw CutError.message("No test defaults.") }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ShortcutStore(defaults: defaults)
+        store.set(Shortcut("k", [.command, .shift]), for: .record)
+        try require(store.conflict(Shortcut("k", [.shift, .command]), for: .export) == .record
+                    && store.conflict(Shortcut("r"), for: .split) == nil
+                    && ShortcutStore(defaults: defaults)[.record].label == "⇧⌘K",
+                    "A changed shortcut must be saved and protected from reuse.")
+        store.reset()
+        try require(ShortcutStore(defaults: defaults)[.record] == CutCommand.record.defaultShortcut, "Reset must restore defaults.")
+        print("PASS  Default and customized shortcuts")
+    }
+
+    /// Feeds the writer what a call produces: a picture that stops changing, Mac sound,
+    /// and a microphone that changes format when headphones connect, with a pause between.
+    private static func verifyAppMovie(scratch: URL) async throws {
+        let url = scratch.appendingPathComponent("App call.mp4")
+        let writer = try MovieWriter(url: url, width: 320, height: 240, systemAudio: true, microphone: true)
+        func time(_ seconds: Double) -> CMTime { CMTime(seconds: 100 + seconds, preferredTimescale: 48_000) }
+        var pixels: CVPixelBuffer?
+        CVPixelBufferCreate(nil, 320, 240, kCVPixelFormatType_32BGRA,
+                            [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &pixels)
+        guard let pixels else { throw CutError.message("No test picture.") }
+        for step in 0..<400 {
+            let now = Double(step) / 100
+            if step == 100 { writer.pause(at: time(1)) }
+            if step == 200 { writer.resume(at: time(2)) }
+            if step < 50, step % 5 == 0 {
+                var format: CMVideoFormatDescription?
+                CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: pixels, formatDescriptionOut: &format)
+                guard let format else { throw CutError.message("No test picture format.") }
+                writer.appendPicture(try CMSampleBuffer(imageBuffer: pixels, formatDescription: format, sampleTiming:
+                    CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: time(now), decodeTimeStamp: .invalid)))
+            }
+            // While paused, the Mac plays a sound that must not be in the file.
+            let paused = (100..<200).contains(step)
+            writer.appendSystemAudio(try tone(paused ? 1500 : 440, at: now, rate: 48_000, channels: 2, time: time(now)))
+            let headset = step >= 300
+            writer.appendMicrophone(try tone(880, at: now, rate: headset ? 16_000 : 48_000, channels: headset ? 1 : 2, time: time(now)))
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        writer.end(at: time(4))
+        try await writer.finish()
+        let source = try await SourceVideo(url: url)
+        try require(abs(source.bounds.duration - 3) < 0.1, "The picture must last as long as the call: \(source.bounds.duration).")
+        let result = try await RecordingFiles.finishScreen([url], at: url)
+        let movie = try await SourceVideo(url: result.url)
+        let wave = scratch.appendingPathComponent("App call.wav")
+        try movie.makeWave(at: wave)
+        let pcm = try Data(contentsOf: wave).dropFirst(44)
+        for start in [0.4, 1.4, 2.4] {
+            let part = pcm.dropFirst(Int(start * Double(SpeechWave.sampleRate)) * 2).prefix(SpeechWave.bytesPerSecond / 4)
+            let levels = [440.0, 880, 1500].map { strength(of: $0, in: part) }
+            try require(levels[0] > 0.01 && levels[1] > 0.01 && levels[2] < 0.002,
+                        "Both sides must be heard at \(start) s, before and after headphones connect: \(levels).")
+        }
+        try require(abs(movie.bounds.duration - 3) < 0.1, "Mixing the sound must keep the full picture.")
+        print("PASS  App call with both sides, a pause, a still picture and a microphone change")
+    }
+
+    private static func tone(_ frequency: Double, at start: Double, rate: Double, channels: UInt32, time: CMTime) throws -> CMSampleBuffer {
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: channels),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(rate / 100)) else {
+            throw CutError.message("No test sound.")
+        }
+        buffer.frameLength = buffer.frameCapacity
+        for channel in 0..<Int(channels) {
+            for frame in 0..<Int(buffer.frameLength) {
+                buffer.floatChannelData![channel][frame] = Float(0.3 * sin(2 * .pi * frequency * (start + Double(frame) / rate)))
+            }
+        }
+        var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: CMTimeScale(rate)), presentationTimeStamp: time,
+                                        decodeTimeStamp: .invalid)
+        var sample: CMSampleBuffer?
+        CMSampleBufferCreate(allocator: nil, dataBuffer: nil, dataReady: false, makeDataReadyCallback: nil, refcon: nil,
+                             formatDescription: format.formatDescription, sampleCount: CMItemCount(buffer.frameLength),
+                             sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleSizeEntryCount: 0,
+                             sampleSizeArray: nil, sampleBufferOut: &sample)
+        guard let sample, CMSampleBufferSetDataBufferFromAudioBufferList(sample, blockBufferAllocator: nil,
+            blockBufferMemoryAllocator: nil, flags: 0, bufferList: buffer.audioBufferList) == noErr else {
+            throw CutError.message("No test sound.")
+        }
+        return sample
     }
 
     private static func verifyPanelPlacement() throws {

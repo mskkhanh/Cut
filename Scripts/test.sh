@@ -41,6 +41,11 @@ ffmpeg -hide_banner -loglevel error -y \
 
 xcrun swiftc -O -swift-version 5 -target arm64-apple-macosx15.0 \
     -module-cache-path "${CUT_TEST_MODULE_CACHE:-$scratch/swift-cache}" -enable-bare-slash-regex \
-    "$root"/Sources/{Timeline,Proofreading,Media,Music,Analyzer,Rendering,Presets,Projects,Publishing,YouTubeOAuth,RecordingFiles,RecordingCapture,RecordingPanelGeometry,EditorModel}.swift \
+    "$root"/Sources/{Timeline,Proofreading,Media,Music,Analyzer,Rendering,Presets,Projects,Publishing,YouTubeOAuth,RecordingFiles,RecordingCapture,AppRecording,AppWindows,AreaPicker,RecordingPreferences,Shortcuts,RecordingPanelGeometry,EditorModel}.swift \
     "$root"/Tests/{SelfTest,PublishingTest,RecordingTest}.swift -o "$scratch/SelfTest"
-"$scratch/SelfTest" "$resources" "$scratch/fixture.mp4" "$scratch/source-no-audio.mp4" "$scratch" "$@"
+CUT_TEST_PART=recording "$scratch/SelfTest" "$resources" "$scratch/fixture.mp4" "$scratch/source-no-audio.mp4" "$scratch" "$@" &
+recording=$!
+status=0
+CUT_TEST_PART=editing "$scratch/SelfTest" "$resources" "$scratch/fixture.mp4" "$scratch/source-no-audio.mp4" "$scratch" "$@" || status=1
+wait "$recording" || status=1
+exit "$status"

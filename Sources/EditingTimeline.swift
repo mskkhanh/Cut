@@ -467,13 +467,14 @@ struct EditingShortcuts: NSViewRepresentable {
 
                     let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift, .function])
                     let character = event.charactersIgnoringModifiers?.lowercased()
-                    if modifiers.isEmpty && character == "c" && editor.canSplit {
+                    let shortcuts = ShortcutStore.shared
+                    if shortcuts.matches(.split, event) && editor.canSplit {
                         if !event.isARepeat { editor.split() }
-                    } else if modifiers.isEmpty && character == "d" && editor.canDelete {
+                    } else if shortcuts.matches(.delete, event) && editor.canDelete {
                         if !event.isARepeat { editor.deleteSelection() }
                     } else if modifiers.isEmpty && (event.keyCode == 51 || event.keyCode == 117) && editor.canDeleteTranscript {
                         if !event.isARepeat { editor.deleteSelectedCaptions() }
-                    } else if modifiers.isEmpty && character == " " && editor.canPlay {
+                    } else if shortcuts.matches(.play, event) && editor.canPlay {
                         if !event.isARepeat { editor.togglePlayback() }
                     } else if modifiers == .command && character == "z" && editor.canUndo {
                         if !event.isARepeat { editor.undo() }

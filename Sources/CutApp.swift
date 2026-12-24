@@ -5,15 +5,23 @@ import UniformTypeIdentifiers
 
 @main
 struct CutApp: App {
+    @NSApplicationDelegateAdaptor private var delegate: CutAppDelegate
     @StateObject private var editor = EditorModel(projectStore: .local)
     @StateObject private var connections = PublishingConnections()
     @StateObject private var recorder = RecordingController()
+    @ObservedObject private var shortcuts = ShortcutStore.shared
     private var showExportOptions = State<Bool>(initialValue: false)
     private var exportRequest = State<(project: UUID, jobs: [VideoExportJob], destination: PublishDestination)?>(initialValue: nil)
     private var publishRequest = State<PublishRequest?>(initialValue: nil)
     private var studioFile = State<URL?>(initialValue: nil)
     private var pendingRecording = State<(result: RecordingResult, placement: EditorModel.RecordingPlacement?)?>(initialValue: nil)
     private var recordingPlacement = State<EditorModel.RecordingPlacement?>(initialValue: nil)
+
+    init() {
+        // The system waits so long that tooltips seem to be missing.
+        UserDefaults.standard.register(defaults: ["NSInitialToolTipDelay": 400])
+        RecordingPreferences.register()
+    }
 
     var body: some Scene {
         Window("Cut", id: "editor") {
@@ -73,24 +81,27 @@ struct CutApp: App {
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("New Project", action: newProject)
-                    .keyboardShortcut("n")
+                    .keyboardShortcut(shortcuts[.newProject].keyboardShortcut)
                     .disabled(editor.busy || recorder.isBusy)
                 Button("Projects", action: showProjects)
+                    .keyboardShortcut(shortcuts[.projects].keyboardShortcut)
                     .disabled(editor.showsProjects || editor.busy || recorder.isBusy)
                 Button("Open Video…", action: openVideo)
-                    .keyboardShortcut("o")
+                    .keyboardShortcut(shortcuts[.openVideo].keyboardShortcut)
                     .disabled(editor.busy || recorder.isBusy)
                 Button("Recording Toolbar", action: showRecorder)
-                    .keyboardShortcut("5", modifiers: .command)
+                    .keyboardShortcut(shortcuts[.recorder].keyboardShortcut)
                     .disabled(!canUseRecorder)
                 Button(recorder.phase.isPaused ? "Resume Recording" : "Pause Recording", action: recorder.togglePause)
-                    .keyboardShortcut("5", modifiers: [.command, .option])
+                    .keyboardShortcut(shortcuts[.pauseRecording].keyboardShortcut)
                     .disabled(!recorder.phase.canTogglePause)
                 Button("Export…", action: showExport)
-                    .keyboardShortcut("e")
+                    .keyboardShortcut(shortcuts[.export].keyboardShortcut)
                     .disabled(!editor.canExport || recorder.isBusy)
             }
         }
+
+        Settings { SettingsView() }
     }
 
     private var titleBar: some View {
@@ -109,7 +120,7 @@ struct CutApp: App {
                     .buttonStyle(CutButtonStyle(iconOnly: true))
                     .focusEffectDisabled()
                     .accessibilityLabel("Projects")
-                    .help("Projects")
+                    .commandHelp(.projects)
                     .disabled(editor.busy || recorder.isBusy)
             }
             recordButton
@@ -149,7 +160,7 @@ struct CutApp: App {
         .buttonStyle(CutButtonStyle(iconOnly: true))
         .focusEffectDisabled()
         .accessibilityLabel("Open Video")
-        .help("Open Video (⌘O)")
+        .commandHelp(.openVideo)
         .disabled(editor.busy || recorder.isBusy)
     }
 
@@ -171,7 +182,7 @@ struct CutApp: App {
         .buttonStyle(CutButtonStyle(iconOnly: true, recording: active && !paused))
         .focusEffectDisabled()
         .accessibilityLabel(label)
-        .help("\(label) (\(active ? "⌥⌘5" : "⌘5"))")
+        .commandHelp(active ? .pauseRecording : .recorder, label)
         .disabled(active ? !recorder.phase.canTogglePause : !canUseRecorder)
     }
 
@@ -187,6 +198,8 @@ struct CutApp: App {
         let placement = recordingPlacement
         recorder.willStart = { [weak editor] in
             placement.wrappedValue = editor?.recordingPlacement()
+            // The hidden editor must not decode video or play sound into the recording.
+            if let editor, editor.isPlaying { editor.togglePlayback() }
         }
         recorder.completed = { [weak editor] recording in
             guard let editor else { return }
@@ -214,7 +227,7 @@ struct CutApp: App {
         }
         .buttonStyle(CutButtonStyle())
         .accessibilityLabel("Export")
-        .help("Export as MP4 (⌘E)")
+        .commandHelp(.export)
         .disabled(!editor.canExport || recorder.isBusy)
     }
 
@@ -248,6 +261,13 @@ struct CutApp: App {
         } else {
             editor.revealExport()
         }
+    }
+}
+
+/// Cut quits with its window, except while the window is hidden for a recording.
+private final class CutAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        !RecordingController.hidesEditor
     }
 }
 
@@ -401,6 +421,7 @@ private struct ExportOptions: View {
 
 struct EditorView: View {
     @ObservedObject var editor: EditorModel
+    @ObservedObject private var shortcuts = ShortcutStore.shared
     @StateObject private var library = MusicLibraryModel()
     @FocusState private var focusedTab: EditorModel.InspectorTab?
     @FocusState private var focusedCaptionField: UUID?
@@ -449,13 +470,13 @@ struct EditorView: View {
             }
             .buttonStyle(CutButtonStyle(iconOnly: true))
             .accessibilityLabel(editor.isPlaying ? "Pause" : "Play")
-            .help("Play or pause (Space)")
+            .commandHelp(.play)
             .disabled(!editor.canPlay)
             Text(cutClock(editor.currentTime) + " / " + cutClock(editor.playbackEnd))
                 .font(.system(size: 10, weight: .medium, design: .monospaced))
             Spacer()
             Menu {
-                Button("Fit") { editor.setTimelineZoom(1) }
+                Button("Fit") { editor.setTimelineZoom(1) }.keyboardShortcut(shortcuts[.zoomFit].keyboardShortcut)
                 Button("2×") { editor.setTimelineZoom(2) }
                 Button("4×") { editor.setTimelineZoom(4) }
             } label: {
@@ -463,6 +484,7 @@ struct EditorView: View {
                      : "\(editor.timelineZoom.formatted(.number.precision(.fractionLength(0...1))))×")
             }
             .accessibilityLabel("Timeline Zoom")
+            .commandHelp(.zoomFit, "Timeline Zoom, Fit")
             .fixedSize()
             .disabled(editor.timelineExtent <= 0)
         }
@@ -518,6 +540,7 @@ struct EditorView: View {
                                 .font(.system(size: 15, weight: .medium))
                                 .foregroundStyle(.white)
                             Button("Choose File…", action: editor.choose)
+                                .commandHelp(.openVideo)
                                 .controlSize(.small)
                                 .disabled(editor.busy)
                         }
@@ -574,6 +597,7 @@ struct EditorView: View {
                     return .handled
                 }
                 .accessibilityAddTraits(selected ? .isSelected : [])
+                .command(tab.command)
             }
         }
         .padding(2)
@@ -659,16 +683,15 @@ struct EditorView: View {
                 HStack {
                     Text("Framing")
                     Spacer()
-                    Picker("Framing", selection: $editor.framing) {
-                        ForEach(Framing.allCases) { framing in Text(framing.label).tag(framing) }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .fixedSize()
+                    CutSegments(title: "Framing", items: [
+                        .init(value: .fill, label: Framing.fill.label, command: .fill),
+                        .init(value: .fit, label: Framing.fit.label, command: .fit),
+                    ], selection: $editor.framing)
                 }
                 Divider().padding(.vertical, 1)
                 HStack {
                     Button("Trim Pauses", action: editor.cutPauses)
+                        .command(.trimPauses, help: "Remove silences longer than the selected duration")
                         .disabled(editor.duration <= 0 || editor.requestedPauseThreshold != nil)
                     Spacer()
                     Picker("Minimum Pause", selection: $editor.minimumPause) {
@@ -725,7 +748,7 @@ struct EditorView: View {
                 .focusEffectDisabled()
                 .accessibilityLabel(size.menuLabel(for: originalSize))
                 .accessibilityValue(active ? "Selected" : "")
-                .help(size.menuLabel(for: originalSize))
+                .command(CutCommand(size), help: size.menuLabel(for: originalSize))
             }
         }
     }
@@ -907,5 +930,17 @@ private struct PlayerSurface: NSViewRepresentable {
 
     func updateNSView(_ view: NSView, context: Context) {
         (view.layer as? AVPlayerLayer)?.player = player
+    }
+}
+
+private extension EditorModel.InspectorTab {
+    var command: CutCommand {
+        switch self {
+        case .video: .videoTab
+        case .audio: .audioTab
+        case .captions: .captionsTab
+        case .filters: .filtersTab
+        case .presets: .presetsTab
+        }
     }
 }

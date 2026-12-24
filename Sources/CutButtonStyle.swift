@@ -1,5 +1,44 @@
 import SwiftUI
 
+/// A segmented control whose segments each have a tooltip and an optional shortcut.
+/// The system segmented picker cannot show a tooltip per segment.
+struct CutSegments<Value: Hashable>: View {
+    struct Item {
+        let value: Value
+        let label: String
+        let command: CutCommand
+        var help: String?
+    }
+
+    let title: String
+    let items: [Item]
+    @Binding var selection: Value
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(items, id: \.value) { item in
+                let selected = item.value == selection
+                Button { selection = item.value } label: {
+                    Text(item.label)
+                        .padding(.horizontal, 9)
+                        .frame(height: 19)
+                        .background(Color.primary.opacity(selected ? 0.17 : 0), in: RoundedRectangle(cornerRadius: 4))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .focusEffectDisabled()
+                .command(item.command, help: item.help)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .padding(2)
+        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+        .fixedSize()
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(title)
+    }
+}
+
 struct CutButtonStyle: ButtonStyle {
     var iconOnly = false
     var recording = false

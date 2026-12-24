@@ -10,7 +10,15 @@ enum RecordingEvent: Sendable {
     case failed(String)
 }
 
-final class ScreenRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, @unchecked Sendable {
+@MainActor
+protocol MovieRecorder: AnyObject {
+    var completedFiles: [URL] { get }
+    func pause() throws
+    func resume() throws
+    func stop() async throws
+}
+
+final class ScreenRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, MovieRecorder, @unchecked Sendable {
     private let onEvent: @Sendable (RecordingEvent) -> Void
     private var stream: SCStream?
     private var output: SCRecordingOutput?
@@ -67,14 +75,15 @@ final class ScreenRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegat
         try addOutput(to: stream, at: url)
     }
 
-    static func configuration(width: Double, height: Double, microphone: Bool, systemAudio: Bool) -> SCStreamConfiguration {
+    nonisolated static func configuration(width: Double, height: Double, microphone: Bool, systemAudio: Bool) -> SCStreamConfiguration {
         let configuration = SCStreamConfiguration()
-        let scale = min(1, 3840 / max(1, width), 3840 / max(1, height),
+        let limit = Double(RecordingPreferences.sizeLimit)
+        let scale = min(1, limit / max(1, width), limit / max(1, height),
                         sqrt((3840 * 2160) / max(1, width * height)))
         configuration.width = max(2, Int(width * scale) / 2 * 2)
         configuration.height = max(2, Int(height * scale) / 2 * 2)
-        configuration.minimumFrameInterval = CMTime(value: 1, timescale: 30)
-        configuration.showsCursor = true
+        configuration.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(RecordingPreferences.frameRate))
+        configuration.showsCursor = RecordingPreferences.showsPointer
         configuration.capturesAudio = systemAudio
         configuration.captureMicrophone = microphone
         return configuration

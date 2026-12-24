@@ -10,6 +10,11 @@ final class RecordingController: NSObject, ObservableObject {
         let name: String
     }
 
+    struct App: Identifiable, Equatable {
+        let id: String
+        let name: String
+    }
+
     enum Phase: Equatable {
         case idle, starting, recording(Date), pausing(Date), paused(TimeInterval), resuming(TimeInterval), finishing
 
@@ -43,22 +48,46 @@ final class RecordingController: NSObject, ObservableObject {
         }
     }
 
-    @Published var mode = RecordingMode.screen
+    @Published var mode = RecordingMode.screen {
+        // An app recording is meant for calls, so start with both sides of the sound.
+        didSet {
+            guard mode != oldValue else { return }
+            if mode == .app {
+                microphone = true
+                systemAudio = true
+            }
+            showApp()
+        }
+    }
     @Published var microphone = true
     @Published var systemAudio = false
     @Published var webcamSize = OutputSize.landscape
     @Published var displayID = CGMainDisplayID()
     @Published private(set) var displays: [Display] = []
+    @Published private(set) var apps: [App] = []
+    @Published var appID = UserDefaults.standard.string(forKey: "recordingApp") ?? "" {
+        didSet {
+            guard appID != oldValue else { return }
+            UserDefaults.standard.set(appID, forKey: "recordingApp")
+            showApp()
+        }
+    }
+    @Published private(set) var area: AppArea?
     @Published private(set) var phase = Phase.idle
     @Published private(set) var preview: AVCaptureVideoPreviewLayer?
     @Published private(set) var error: String?
 
     private var panel: NSPanel?
     private var stopItem: NSStatusItem?
-    private var screen: ScreenRecorder?
+    private var screen: (any MovieRecorder)?
     private var camera: CameraRecorder?
     private var webcamOverlay: NSPanel?
     private var capture: Capture?
+    private var hiddenWindows: [NSWindow] = [] {
+        didSet { Self.hidesEditor = !hiddenWindows.isEmpty }
+    }
+    private(set) static var hidesEditor = false
+    private var areaPicker: AreaPicker?
 
     private struct Capture {
         let id = UUID()
@@ -84,6 +113,77 @@ final class RecordingController: NSObject, ObservableObject {
     func close() {
         guard phase == .idle else { return }
         panel?.orderOut(nil)
+        closeAreaPicker()
+        area = nil
+        restoreEditor()
+    }
+
+    private func restoreEditor() {
+        for window in hiddenWindows { window.makeKeyAndOrderFront(nil) }
+        if !hiddenWindows.isEmpty { hiddenWindows = [] }
+    }
+
+    private var selectedApp: NSRunningApplication? {
+        NSRunningApplication.runningApplications(withBundleIdentifier: appID).first
+    }
+
+    /// Brings the app to the front and offers to select a part of its window.
+    private func showApp() {
+        closeAreaPicker()
+        area = nil
+        guard phase == .idle, mode == .app, panel?.isVisible == true, let app = selectedApp, let url = app.bundleURL else { return }
+        NSWorkspace.shared.openApplication(at: url, configuration: .init()) { _, _ in }
+        if RecordingPreferences.asksForArea { pickArea(of: app) }
+    }
+
+    func toggleArea() {
+        guard phase == .idle, let app = selectedApp else { return }
+        let hadArea = area != nil
+        closeAreaPicker()
+        area = nil
+        if !hadArea { pickArea(of: app) }
+    }
+
+    private func pickArea(of app: NSRunningApplication) {
+        areaPicker = AreaPicker(app: app) { [weak self] area in
+            self?.area = area
+            self?.panel?.makeKey()
+        }
+        panel?.orderFrontRegardless()
+    }
+
+    private func closeAreaPicker() {
+        areaPicker?.close()
+        areaPicker = nil
+    }
+
+    /// The editor would cover what is about to be recorded. It returns with the
+    /// finished recording, or when the toolbar closes.
+    private func hideEditor() {
+        guard RecordingPreferences.hidesEditor else { return }
+        let windows = NSApp.windows.filter {
+            $0.isVisible && $0.canBecomeMain && !($0 is NSPanel) && !$0.styleMask.contains(.fullScreen)
+        }
+        guard !windows.isEmpty else { return }
+        hiddenWindows = windows
+        for window in windows { window.orderOut(nil) }
+    }
+
+    func refreshApps() {
+        let running = NSWorkspace.shared.runningApplications.compactMap { app -> App? in
+            guard app.activationPolicy == .regular, app != .current,
+                  let id = app.bundleIdentifier, let name = app.localizedName else { return nil }
+            return App(id: id, name: name)
+        }
+        apps = running.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        guard phase == .idle, !apps.contains(where: { $0.id == appID }) else { return }
+        // Start with the app that was in use before Cut.
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+            as? [[CFString: Any]] ?? []
+        let front = windows.lazy.compactMap { info in
+            (info[kCGWindowOwnerPID] as? pid_t).flatMap(NSRunningApplication.init(processIdentifier:))?.bundleIdentifier
+        }.first { id in apps.contains { $0.id == id } }
+        if let id = front ?? apps.first?.id { appID = id }
     }
 
     func openRecordingsFolder() {
@@ -106,6 +206,7 @@ final class RecordingController: NSObject, ObservableObject {
         if !displays.contains(where: { $0.id == displayID }) {
             displayID = displays.first?.id ?? CGMainDisplayID()
         }
+        refreshApps()
         error = nil
         let firstOpening = panel == nil
         if panel == nil {
@@ -120,6 +221,7 @@ final class RecordingController: NSObject, ObservableObject {
             window.level = .floating
             window.isMovableByWindowBackground = true
             window.hidesOnDeactivate = false
+            window.allowsToolTipsWhenApplicationIsInactive = true
             window.isExcludedFromWindowsMenu = true
             window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
             window.contentViewController = NSHostingController(rootView: RecordingToolbar(controller: self).environment(\.colorScheme, .dark))
@@ -127,7 +229,9 @@ final class RecordingController: NSObject, ObservableObject {
         }
         guard let panel else { return }
         resizePanel(initial: firstOpening)
+        hideEditor()
         panel.makeKeyAndOrderFront(nil)
+        showApp()
     }
 
     private static func identifier(of screen: NSScreen) -> CGDirectDisplayID? {
@@ -156,6 +260,9 @@ final class RecordingController: NSObject, ObservableObject {
         let mic = microphone
         let systemAudio = systemAudio
         let targetDisplay = displayID
+        let targetApp = selectedApp
+        let targetArea = area
+        closeAreaPicker()
         let size = mode == .webcam ? webcamSize : nil
         Task { [self] in
             do {
@@ -175,6 +282,13 @@ final class RecordingController: NSObject, ObservableObject {
                     if mode.includesWebcam { try await showWebcamOverlay(on: targetDisplay, onEvent: onEvent) }
                     try await startScreen(displayID: targetDisplay, microphone: mic,
                                           systemAudio: systemAudio, url: url, onEvent: onEvent)
+                case .app:
+                    guard let app = targetApp else {
+                        throw CutError.message("Open the app you want to record, then try again.")
+                    }
+                    let recorder = AppRecorder(onEvent: onEvent)
+                    screen = recorder
+                    try await recorder.start(app: app, area: targetArea, microphone: mic, systemAudio: systemAudio, url: url)
                 case .webcam:
                     let recorder = CameraRecorder(onEvent: onEvent)
                     camera = recorder
@@ -331,6 +445,8 @@ final class RecordingController: NSObject, ObservableObject {
                     }
                     reset()
                     panel?.orderOut(nil)
+                    area = nil
+                    restoreEditor()
                     completed?(result)
                 } catch {
                     await recover(capture, message: error.localizedDescription)
@@ -367,6 +483,7 @@ final class RecordingController: NSObject, ObservableObject {
         panel?.orderFront(nil)
         error = readable ? message + " Original saved as \(capture.url.lastPathComponent)." : message
         if readable {
+            restoreEditor()
             completed?(RecordingResult(url: capture.url, size: nil))
         }
     }
@@ -415,13 +532,20 @@ private struct RecordingToolbar: View {
         }
         .buttonStyle(CutButtonStyle())
         .tint(.gray)
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)) { _ in
+            controller.refreshApps()
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { _ in
+            controller.refreshApps()
+        }
         .onChange(of: controller.phase) { _, _ in controller.resizePanel() }
         .onChange(of: controller.mode) { _, _ in controller.resizePanel() }
+        .onChange(of: controller.area) { _, _ in controller.resizePanel() }
         .onChange(of: controller.error) { _, _ in controller.resizePanel() }
     }
 
     private var panelWidth: CGFloat {
-        guard controller.phase.isRecording else { return 336 }
+        guard controller.phase.isRecording else { return 376 }
         guard controller.mode == .webcam else { return 230 }
         return previewSize.width + 20
     }
@@ -435,18 +559,13 @@ private struct RecordingToolbar: View {
     private var setup: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 6) {
-                Picker("Recording Mode", selection: $controller.mode) {
-                    ForEach(RecordingMode.allCases) { mode in
-                        Text(mode == .screenWithWebcam ? "Both" : mode.rawValue)
-                            .accessibilityLabel(mode.rawValue)
-                            .help(mode.rawValue)
-                            .tag(mode)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 174, alignment: .leading)
-                .focusEffectDisabled()
+                CutSegments(title: "Recording Mode", items: [
+                    .init(value: .screen, label: "Screen", command: .recordScreen),
+                    .init(value: .app, label: "App", command: .recordApp,
+                          help: "Record one app, with the sound from both sides of a call"),
+                    .init(value: .webcam, label: "Webcam", command: .recordWebcam),
+                    .init(value: .screenWithWebcam, label: "Both", command: .recordBoth),
+                ], selection: $controller.mode)
                 Spacer(minLength: 4)
                 Button(action: controller.start) {
                     Label("Record", systemImage: "record.circle")
@@ -454,17 +573,35 @@ private struct RecordingToolbar: View {
                 }
                 .buttonStyle(CutButtonStyle(recording: true))
                 .focusEffectDisabled()
+                .command(.record)
                 Button(action: controller.close) { Image(systemName: "xmark") }
                     .buttonStyle(CutButtonStyle(iconOnly: true))
                     .accessibilityLabel("Close Recording Toolbar")
                     .keyboardShortcut(.cancelAction)
+                    .help("Close (Esc)")
             }
-            if controller.mode.includesScreen, controller.displays.count > 1 {
+            if controller.mode == .app {
+                HStack(spacing: 8) {
+                    Picker("App", selection: $controller.appID) {
+                        ForEach(controller.apps) { app in Text(app.name).tag(app.id) }
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                    .frame(maxWidth: 230, alignment: .leading)
+                    .help("App to record")
+                    Spacer(minLength: 0)
+                    Button(controller.area == nil ? "Select Area" : "Whole App", action: controller.toggleArea)
+                        .focusEffectDisabled()
+                        .command(.area, help: controller.area == nil ? "Record only a part of the window"
+                                 : "Record the whole app again")
+                }
+            } else if controller.mode.includesScreen, controller.displays.count > 1 {
                 Picker("Display", selection: $controller.displayID) {
                     ForEach(controller.displays) { display in Text(display.name).tag(display.id) }
                 }
                 .labelsHidden()
                 .frame(maxWidth: 190)
+                .help("Display to record")
             }
             HStack(spacing: 10) {
                 if controller.mode == .webcam {
@@ -479,8 +616,10 @@ private struct RecordingToolbar: View {
                     .focusEffectDisabled()
                 }
                 Toggle("Microphone", isOn: $controller.microphone)
+                    .command(.microphone, help: "Record your voice")
                 if controller.mode.includesScreen {
                     Toggle("System Audio", isOn: $controller.systemAudio)
+                        .command(.systemAudio, help: "Record everything your Mac plays, also with headphones")
                 }
                 Spacer(minLength: 0)
                 Button(action: controller.openRecordingsFolder) {
@@ -488,7 +627,7 @@ private struct RecordingToolbar: View {
                 }
                 .buttonStyle(CutButtonStyle(iconOnly: true))
                 .accessibilityLabel("Open Cut Recordings in Finder")
-                .help("Open Cut Recordings in Finder")
+                .command(.recordings)
             }
             .toggleStyle(.checkbox)
         }
@@ -519,8 +658,7 @@ private struct RecordingToolbar: View {
                 }
                 .buttonStyle(CutButtonStyle(iconOnly: true, recording: !controller.phase.isPaused))
                 .accessibilityLabel(pauseLabel)
-                .help("\(pauseLabel) (⌥⌘5)")
-                .keyboardShortcut("5", modifiers: [.command, .option])
+                .command(.pauseRecording, help: pauseLabel)
                 .disabled(!controller.phase.canTogglePause)
                 Button(action: controller.stop) {
                     HStack(spacing: 5) {
@@ -530,7 +668,7 @@ private struct RecordingToolbar: View {
                     .fixedSize()
                 }
                     .focusEffectDisabled()
-                    .help("Stop Recording (⌘5)")
+                    .commandHelp(.recorder, "Stop Recording")
                 .disabled(!controller.phase.canTogglePause)
             }
             if let layer = controller.preview {
