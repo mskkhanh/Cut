@@ -59,6 +59,25 @@ enum SelfTest {
         try require(actual == expected, "Cần đúng 18/18 từ và dấu trên clip có lời thoại biết trước. Nhận được: \(actual.joined(separator: " "))")
         print("PASS  Nhận đúng \(actual.count)/\(expected.count) từ và dấu từ âm thanh")
 
+        for span in result.speech {
+            let nearest = result.captions.map { abs($0.span.start - span.start) }.min() ?? 9
+            try require(nearest <= 0.2, "Chữ đầu câu lệch tiếng \(seconds(nearest)) giây ở \(seconds(span.start)).")
+        }
+        var rough = result.captions
+        for index in rough.indices {
+            rough[index].span.start = max(0, rough[index].span.start - 0.7)
+            rough[index].span.end = max(0.05, rough[index].span.end - 0.7)
+        }
+        rough[4].text = "Mình"  // A word that was corrected by hand.
+        let timed = Analyzer.retime(rough, from: result.captions) ?? []
+        try require(timed.map(\.id) == rough.map(\.id) && timed[4].text == "Mình"
+                    && zip(timed, result.captions).enumerated().allSatisfy { index, pair in
+                        abs(pair.0.span.start - pair.1.span.start) < (index == 4 ? 0.8 : 0.001) },
+                    "Khớp lại giờ của phụ đề cũ bị sai.")
+        try require(Analyzer.retime([Caption(text: "khác", span: Span(start: 0, end: 1))], from: result.captions) == nil,
+                    "Không được khớp phụ đề của âm thanh khác.")
+        print("PASS  Chữ đầu câu hiện đúng lúc với tiếng, phụ đề cũ được khớp lại và giữ chữ đã sửa")
+
         let timeline = CutTimeline(source: source.bounds, speech: result.speech, minimumPause: 0.65)
         try require(timeline.cutCount == 1 && timeline.shortenedBy >= 1.8,
                     "Cắt khoảng có tiếng nền nhưng không thoại: \(timeline.cutCount) khoảng, \(timeline.shortenedBy) giây.")

@@ -50,7 +50,7 @@ ffmpeg -hide_banner -loglevel error -y -f lavfi -i 'sine=frequency=440:sample_ra
 
 xcrun swiftc -O -swift-version 5 -target arm64-apple-macosx15.0 \
     -module-cache-path "${CUT_TEST_MODULE_CACHE:-$scratch/swift-cache}" -enable-bare-slash-regex \
-    "$root"/Sources/{Timeline,Proofreading,Media,Music,Analyzer,Rendering,Presets,Projects,Publishing,YouTubeOAuth,RecordingFiles,RecordingCapture,AppRecording,AppWindows,AreaPicker,RecordingPreferences,Shortcuts,RecordingPanelGeometry,EditorModel,Voice,Podcast}.swift \
+    "$root"/Sources/{Timeline,Proofreading,Media,Music,Analyzer,Rendering,Presets,Projects,Publishing,YouTubeOAuth,RecordingFiles,RecordingCapture,AppRecording,AppWindows,AreaPicker,RecordingPreferences,Shortcuts,RecordingPanelGeometry,EditorModel,Voice,Podcast,PodcastLayout}.swift \
     "$root"/Tests/{SelfTest,PublishingTest,RecordingTest,VoiceTest,PodcastTest}.swift -o "$scratch/SelfTest"
 CUT_TEST_PART=recording "$scratch/SelfTest" "$resources" "$scratch/fixture.mp4" "$scratch/source-no-audio.mp4" "$scratch" "$@" &
 recording=$!

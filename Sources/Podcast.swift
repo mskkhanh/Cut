@@ -154,6 +154,17 @@ struct PodcastScene: @unchecked Sendable {
     }
 }
 
+extension PodcastScene {
+    func templatePictures() -> [PodcastTemplate: CGImage] {
+        let loud = wave.bars(at: PodcastWave.frame(at: min(5, wave.duration / 2)))
+        return Dictionary(uniqueKeysWithValues: PodcastTemplate.allCases.compactMap { template in
+            let layout = PodcastLayout(template: template, episode: "Episode 1", title: "Your title")
+            let art = try? PodcastArt(size: CGSize(width: 288, height: 162), avatar: avatar, background: nil, layout: layout)
+            return art?.image(bars: loud).map { (template, $0) }
+        })
+    }
+}
+
 struct PodcastPicture: @unchecked Sendable {
     let title: String
     let image: CGImage
@@ -168,20 +179,22 @@ struct PodcastArt: @unchecked Sendable {
     private let still: CIImage
     private let center: CGPoint
     private let radius: CGFloat
+    private let ink: Bool
     /// The square that holds the avatar and its longest bars.
     private let area: CGRect
     private static let space = CGColorSpace(name: CGColorSpace.sRGB)!
     private static let format = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
 
-    /// Captions stay above the avatar, except in a wide picture where they are beside it.
-    var captionBottom: CGFloat { size.width > size.height ? 0 : area.maxY + size.width * 0.03 }
+    /// The middle and the bottom of captions.
+    let captionPlace: CGPoint
 
-    init(size: CGSize, avatar: CGImage?, background: CGImage?) throws {
-        let side = min(size.width, size.height)
+    init(size: CGSize, avatar: CGImage?, background: CGImage?, layout: PodcastLayout = PodcastLayout()) throws {
         self.size = size
-        radius = side * 0.154
-        let reach = (radius * 1.62).rounded(.up), margin = (side * 0.035).rounded()
-        area = CGRect(x: size.width - margin - reach * 2, y: margin, width: reach * 2, height: reach * 2)
+        radius = layout.radius(in: size)
+        ink = layout.usesInk(over: background)
+        captionPlace = layout.captionPlace(in: size)
+        let spot = layout.avatarArea(in: size)
+        area = CGRect(x: spot.minX, y: size.height - spot.maxY, width: spot.width, height: spot.height)
         center = CGPoint(x: area.midX, y: area.midY)
         guard let canvas = Self.canvas(size) else { throw CutError.message("Cut could not draw the podcast picture.") }
         let bounds = CGRect(origin: .zero, size: size)
@@ -195,7 +208,10 @@ struct PodcastArt: @unchecked Sendable {
                                    locations: [0, 0.55, 1], count: 3)!
             canvas.drawRadialGradient(shade, startCenter: center, startRadius: 0, endCenter: center,
                                       endRadius: radius * 2.36, options: [])
+        } else {
+            layout.drawBackground(in: canvas, size: size)
         }
+        layout.drawText(in: canvas, size: size, picture: background)
         let circle = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
         canvas.saveGState()
         canvas.addEllipse(in: circle)
@@ -245,7 +261,7 @@ struct PodcastArt: @unchecked Sendable {
         }
         canvas.setLineCap(.round)
         canvas.setLineWidth(inner * step * 0.5)
-        canvas.setStrokeColor(CGColor(gray: 1, alpha: 0.94))
+        canvas.setStrokeColor(CGColor(gray: ink ? 0.11 : 1, alpha: 0.94))
         canvas.strokePath()
     }
 

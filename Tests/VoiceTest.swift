@@ -8,6 +8,14 @@ enum VoiceTest {
         try require(VoiceStore.title(of: "…") == "Voice", "Tên tệp khi văn bản không có chữ.")
         try require(VoiceStore.title(of: String(repeating: "dài ", count: 40)).count < 48, "Tên tệp dài quá.")
 
+        let arrivals = Arrivals()
+        try await VoiceProcess.run(URL(fileURLWithPath: "/bin/bash"),
+                                   ["-c", "for i in 1 2 3; do echo PROGRESS $i 4; sleep 0.4; done; printf 'PROGRESS 4 4'"]) { arrivals.add($0) }
+        let times = arrivals.all
+        try require(times.map(\.value) == [0.25, 0.5, 0.75, 1] && times[1].date.timeIntervalSince(times[0].date) > 0.2
+                    && times[2].date.timeIntervalSince(times[1].date) > 0.2, "Tiến độ phải đến ngay trong lúc chạy.")
+        print("PASS  Tiến độ đọc giọng được báo ngay trong lúc chạy")
+
         guard VoiceStore.local.hasEngine else {
             throw CutError.message("Chưa có bộ đọc giọng. Mở Cut → Voice → Download rồi chạy lại.")
         }
@@ -94,4 +102,11 @@ enum VoiceTest {
     private static func require(_ condition: @autoclosure () throws -> Bool, _ message: String) throws {
         guard try condition() else { throw CutError.message(message) }
     }
+}
+
+private final class Arrivals: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [(value: Double, date: Date)] = []
+    func add(_ value: Double) { lock.withLock { values.append((value, Date())) } }
+    var all: [(value: Double, date: Date)] { lock.withLock { values } }
 }

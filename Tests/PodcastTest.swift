@@ -52,6 +52,8 @@ enum PodcastTest {
     /// Adds, removes and replaces the picture and the voice, then opens the saved project again.
     @MainActor
     private static func editing(audio: URL, scratch: URL) async throws {
+        PodcastLayout.last = PodcastLayout()  // An earlier run may have left another look.
+        defer { PodcastLayout.last = PodcastLayout() }
         let store = ProjectStore(directory: scratch.appendingPathComponent("podcast-projects", isDirectory: true))
         let editor = EditorModel(projectStore: store)
         func settle() async throws {
@@ -91,6 +93,8 @@ enum PodcastTest {
         editor.undo()
         try require(editor.podcastPicture != nil, "Hoàn tác phải trả lại hình.")
 
+        try await looks(editor, picture: red)
+
         editor.select(.voice)
         editor.deleteSelection()
         try require(!editor.hasVoice && editor.duration == 0, "Chưa xóa được giọng.")
@@ -111,7 +115,45 @@ enum PodcastTest {
         for _ in 0..<500 where again.busy { try await Task.sleep(for: .milliseconds(20)) }
         try require(again.podcast?.voice == "voice-sample" && again.podcastPicture?.title == "red" && again.podcast?.avatar != nil
                     && abs(again.duration - length) < 0.1, "Mở lại dự án podcast bị thiếu: \(again.error ?? "")")
+        try require(again.podcastLayout == editor.podcastLayout && again.podcastLayout.template == .paper
+                    && again.podcastLayout.title == "Kiệt sức", "Mở lại dự án mất mẫu nền hoặc chữ.")
         print("PASS  Thêm, xóa, hoàn tác và thay hình nền, giọng đọc; mở lại dự án còn đủ")
+    }
+
+    /// Templates, words and the avatar's place and size.
+    @MainActor
+    private static func looks(_ editor: EditorModel, picture: URL) async throws {
+        editor.select(.picture)
+        editor.deleteSelection()
+        var layout = editor.podcastLayout
+        layout.template = .paper
+        editor.setPodcastLayout(layout)
+        try require(try await corner(editor)[0] > 200, "Mẫu nền sáng không hiện.")
+        layout.position = CGPoint(x: 0, y: 0)
+        layout.scale = 2
+        editor.setPodcastLayout(layout)
+        editor.undo()
+        try require(editor.podcastLayout.position == nil && editor.podcastLayout.template == .paper, "Chưa hoàn tác được chỗ của avatar.")
+        editor.setPodcastText(episode: "Episode 1", title: "Kiệt sức")
+        editor.setPicture(picture)
+
+        for size in [CGSize(width: 1920, height: 1080), CGSize(width: 1080, height: 1920), CGSize(width: 1080, height: 1080),
+                     CGSize(width: 1080, height: 1350)] {
+            for template in PodcastTemplate.allCases {
+                for spot in [nil, CGPoint(x: 0, y: 0), CGPoint(x: 1, y: 1), CGPoint(x: 0.5, y: 0.5)] {
+                    for scale in [0.5, 1, 2] {
+                        let layout = PodcastLayout(template: template, position: spot, scale: scale, episode: "Episode 1", title: "Kiệt sức")
+                        let area = layout.avatarArea(in: size)
+                        try require(CGRect(origin: .zero, size: size).insetBy(dx: -1, dy: -1).contains(area), "Avatar ra ngoài hình: \(area)")
+                        guard spot == nil, scale == 1 else { continue }
+                        let place = layout.captionPlace(in: size), line = size.width * 0.11
+                        let words = CGRect(x: place.x - size.width * 0.12, y: size.height - place.y - line, width: size.width * 0.24, height: line)
+                        try require(!words.intersects(area) && words.minY >= 0 && words.maxY <= size.height, "Phụ đề đè lên avatar: \(template) \(size)")
+                    }
+                }
+            }
+        }
+        print("PASS  Đổi mẫu nền, chữ, chỗ và cỡ avatar; avatar không ra ngoài, phụ đề không đè avatar")
     }
 
     @MainActor

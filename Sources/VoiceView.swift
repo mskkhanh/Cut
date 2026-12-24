@@ -19,6 +19,15 @@ final class VoiceStudio: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published private(set) var readings: [URL] = []
     @Published private(set) var work: Work?
     @Published private(set) var progress = 0.0
+    /// When the first progress arrived. Loading the voice before that takes a few seconds.
+    private var progressStart: Date?
+
+    /// Seconds until the work is done, once there is enough to judge by.
+    var remaining: Double? {
+        guard let progressStart, progress > 0, progress < 1 else { return nil }
+        let elapsed = Date().timeIntervalSince(progressStart)
+        return elapsed < 10 ? nil : elapsed * (1 - progress) / progress
+    }
     /// The file in the player, playing or paused.
     @Published private(set) var playing: URL?
     @Published private(set) var paused = false
@@ -60,6 +69,7 @@ final class VoiceStudio: NSObject, ObservableObject, AVAudioPlayerDelegate {
         guard self.work == nil else { return }
         self.work = work
         progress = 0
+        progressStart = nil
         error = nil
         task = Task {
             do {
@@ -73,7 +83,14 @@ final class VoiceStudio: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     private var report: @Sendable (Double) -> Void {
-        { [weak self] value in Task { @MainActor in self?.progress = value } }
+        { [weak self] value in
+            Task { @MainActor in
+                // A piece that is read again must not move the bar back.
+                guard let self, value > self.progress else { return }
+                if self.progressStart == nil { self.progressStart = Date() }
+                self.progress = value
+            }
+        }
     }
 
     func cancel() { task?.cancel() }
@@ -417,7 +434,7 @@ struct VoiceView: View {
             .accessibilityLabel("Text to read")
             .frame(minHeight: 150)
         if studio.work == .reading {
-            activity("Reading…")
+            activity(studio.progress > 0 ? "Reading…" : "Loading voice…")
         } else {
             HStack {
                 Button { studio.read(text, format: format) } label: {
@@ -500,6 +517,12 @@ struct VoiceView: View {
             if showsBar {
                 Text(label).foregroundStyle(.secondary)
                 ProgressView(value: min(1, studio.progress)).accessibilityLabel(label)
+                Text(min(1, studio.progress).formatted(.percent.precision(.fractionLength(0)).rounded(rule: .down)))
+                    .monospacedDigit()
+                if let remaining = studio.remaining {
+                    Text(remaining < 60 ? "<1 min left" : "\(Int((remaining / 60).rounded(.up))) min left")
+                        .monospacedDigit().foregroundStyle(.secondary)
+                }
             } else {
                 ProgressView().controlSize(.small)
                 Text(label).foregroundStyle(.secondary)

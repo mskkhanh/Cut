@@ -216,6 +216,9 @@ enum VoiceProcess {
 
     static func run(_ program: URL, _ arguments: [String], progress: @escaping @Sendable (Double) -> Void) async throws {
         try Task.checkCancellation()
+        // A long text takes hours, so the Mac must not fall asleep.
+        let activity = ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "Creating a voice recording")
+        defer { ProcessInfo.processInfo.endActivity(activity) }
         let process = Process()
         process.executableURL = program
         process.arguments = arguments
@@ -253,16 +256,38 @@ enum VoiceProcess {
         }
     }
 
-    /// Returns the last line.
+    /// Reports each line as soon as it is written, and returns the last one.
+    /// `FileHandle.bytes` holds the lines back until the process ends.
     private static func lines(of pipe: Pipe, receive: @escaping @Sendable (String) -> Void) async -> String? {
-        var last: String?
-        do {
-            for try await line in pipe.fileHandleForReading.bytes.lines where !line.isEmpty {
-                receive(line)
-                last = line
+        let chunks = AsyncStream<Data> { stream in
+            pipe.fileHandleForReading.readabilityHandler = { handle in
+                let data = handle.availableData
+                if data.isEmpty {
+                    handle.readabilityHandler = nil
+                    stream.finish()
+                } else {
+                    stream.yield(data)
+                }
             }
-        } catch {}
-        return last
+        }
+        return await Task.detached {
+            var last: String?, rest = Data()
+            func report(_ line: Data) {
+                let text = String(decoding: line, as: UTF8.self).trimmingCharacters(in: .newlines)
+                guard !text.isEmpty else { return }
+                receive(text)
+                last = text
+            }
+            for await chunk in chunks {
+                rest.append(chunk)
+                while let end = rest.firstIndex(where: { $0 == 10 || $0 == 13 }) {
+                    report(rest[rest.startIndex..<end])
+                    rest = Data(rest[rest.index(after: end)...])
+                }
+            }
+            report(rest)
+            return last
+        }.value
     }
 
     private final class Running: @unchecked Sendable {

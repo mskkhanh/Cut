@@ -69,6 +69,10 @@ final class EditorModel: ObservableObject {
     private var openedOriginalRecording = false
     @Published private var edits = EditState()
     @Published private(set) var podcast: PodcastScene?
+    private var captionsAligned = false
+    @Published private(set) var templatePictures: [PodcastTemplate: CGImage] = [:]
+    /// Where the avatar goes while it is dragged or resized.
+    @Published var movingLayout: PodcastLayout?
     @Published private var soundtrackPreview: SoundtrackPreview?
     private var undoStack: [UndoEntry] = []
     private var redoStack: [UndoEntry] = []
@@ -141,6 +145,7 @@ final class EditorModel: ObservableObject {
 
     private struct EditState {
         var picture: PodcastPicture?
+        var layout = PodcastLayout()
         var video = VideoEdits()
         var placements: [VideoPlacement] = []
         var recordings: [RecordedClip] = []
@@ -215,6 +220,7 @@ final class EditorModel: ObservableObject {
         }
     }
     var podcastPicture: PodcastPicture? { edits.picture }
+    var podcastLayout: PodcastLayout { edits.layout }
     var musicClips: [MusicClip] { edits.music.filter { $0.visible(in: duration) != nil } }
     var selectedMusicClip: MusicClip? {
         guard case .music(let id) = selection else { return nil }
@@ -291,6 +297,7 @@ final class EditorModel: ObservableObject {
                 source = video
                 podcast = scene?.0
                 edits.picture = scene?.1
+                if scene != nil { edits.layout = .last }
                 settingPresetOptions = true
                 let requestedSize = size ?? (RecordingFiles.isScreenRecording(url) ? .original : nil)
                 openedLandscapeRecording = requestedSize == .landscape
@@ -459,6 +466,7 @@ final class EditorModel: ObservableObject {
                 captionTask = nil
                 proofreader = result.proofreader
                 captions = result.captions + captions.filter { $0.recordingID != nil }
+                captionsAligned = true
                 updateTranscription()
                 if captionsApplied { refresh() }
                 captionPreparation =
@@ -474,6 +482,26 @@ final class EditorModel: ObservableObject {
                     pauseCutError = "Could not detect pauses."
                 }
             }
+        }
+    }
+
+    /// Projects from earlier versions show words too early or too late. Text and edits stay as they are.
+    private func alignSavedCaptions() {
+        guard !captionsAligned, edits.video.deletions.isEmpty, let source, source.audio != nil,
+              captions.contains(where: { $0.recordingID == nil }), let resources = Bundle.main.resourceURL else { return }
+        let job = captionJobID
+        captionTask = Task(priority: .utility) { [weak self] in
+            let result = try? await Analyzer.run(source, resources: resources) { _ in }
+            guard !Task.isCancelled, let self, captionJobID == job else { return }
+            captionTask = nil
+            // Words that were deleted in the meantime were cut at their old times.
+            guard let result, !busy, edits.video.deletions.isEmpty,
+                  let timed = Analyzer.retime(captions.filter { $0.recordingID == nil }, from: result.captions) else { return }
+            captions = timed + captions.filter { $0.recordingID != nil }
+            captionsAligned = true
+            updateTranscription()
+            if captionsApplied { refresh() }
+            scheduleProjectSave()
         }
     }
 
@@ -668,7 +696,7 @@ final class EditorModel: ObservableObject {
         return try VideoEdit(source: source, timeline: timeline, captions: captionsApplied ? captions : [],
                              size: size, framing: framing, music: music,
                              captionStyle: captionStyle, filter: state.filter, recordings: recordingSources(state),
-                             podcast: podcast, picture: state.picture)
+                             podcast: podcast, picture: state.picture, layout: state.layout)
     }
 
     func setSelectedMusicVolume(_ volume: Double) {
@@ -985,6 +1013,25 @@ final class EditorModel: ObservableObject {
         return PodcastPicture(title: file.deletingPathExtension().lastPathComponent, image: image, media: media)
     }
 
+    /// Moves or resizes the avatar, or changes the template.
+    func setPodcastLayout(_ layout: PodcastLayout) {
+        movingLayout = nil
+        guard !busy, podcast != nil, layout != edits.layout else { return }
+        var next = edits
+        next.layout = layout
+        if commit(next, pausingPlayback: false) { PodcastLayout.last = layout }
+    }
+
+    func setPodcastText(episode: String? = nil, title: String? = nil) {
+        guard !busy, podcast != nil else { return }
+        if let episode { edits.layout.episode = episode }
+        if let title { edits.layout.title = title }
+        PodcastLayout.last = edits.layout
+        exportedFiles = []
+        schedulePreview()
+        scheduleProjectSave()
+    }
+
     func chooseVoice() {
         guard !busy, podcast != nil else { return }
         let panel = NSOpenPanel()
@@ -1223,7 +1270,7 @@ final class EditorModel: ObservableObject {
                     let edit = try VideoEdit(source: source, timeline: timeline, captions: exportCaptions,
                                              size: job.size, framing: exportFraming, music: state.music,
                                              captionStyle: exportStyle, filter: state.filter, recordings: recordingSources(state),
-                                             podcast: podcast, picture: state.picture)
+                                             podcast: podcast, picture: state.picture, layout: state.layout)
                     try await edit.export(to: job.url, replaceExisting: false) { [weak self] fraction in
                         let progress = (Double(index) + fraction) / Double(jobs.count)
                         await self?.reportExport(progress, for: exportID)
@@ -1357,6 +1404,7 @@ extension EditorModel {
                 openedLandscapeRecording = snapshot.landscapeRecording
                 detectedSpeech = snapshot.speech
                 captions = snapshot.captions
+                captionsAligned = snapshot.captionsAligned ?? false
                 transcribedRecordings = snapshot.transcribedRecordings
                 if !captions.isEmpty, let dictionary = Bundle.main.resourceURL?.appendingPathComponent("vi.dic") {
                     proofreader = try? VietnameseProofreader(dictionary: dictionary)
@@ -1368,12 +1416,13 @@ extension EditorModel {
                 timelineZoom = Self.limitedTimelineZoom(snapshot.timelineZoom)
                 lastExportFolder = snapshot.exportFolder
                 inspectorTab = .video
-                edits = EditState(picture: picture, video: snapshot.video, placements: snapshot.placements, recordings: recordings,
+                edits = EditState(picture: picture, layout: snapshot.podcast?.layout ?? PodcastLayout(), video: snapshot.video, placements: snapshot.placements, recordings: recordings,
                                   music: music, pauseThreshold: snapshot.appliedPauseThreshold,
                                   filter: snapshot.settings.filter)
                 guard refresh(resetPosition: true) else { return }
                 seekOnTimeline(to: snapshot.playhead)
                 showsProjects = false
+                alignSavedCaptions()
                 preparePrimaryThumbnails(video)
                 for clip in recordings { prepareRecordingThumbnails(clip, project: projectID) }
             } catch {
@@ -1401,6 +1450,8 @@ extension EditorModel {
         player.replaceCurrentItem(with: nil)
         source = nil
         podcast = nil
+        captionsAligned = false
+        movingLayout = nil
         timelineItem = nil
         musicPlayback = nil
         previewedRecording = nil
@@ -1447,8 +1498,9 @@ extension EditorModel {
     private func preparePrimaryThumbnails(_ video: SourceVideo) {
         if let podcast {
             thumbnailTask = Task(priority: .utility) { [weak self] in
-                let images = await Task.detached { podcast.thumbnails() }.value
+                let (images, templates) = await Task.detached { (podcast.thumbnails(), podcast.templatePictures()) }.value
                 guard !Task.isCancelled, let self else { return }
+                templatePictures = templates
                 thumbnails = images
                 if let project = managedProject?.id, let image = images.dropFirst(images.count / 2).first?.image {
                     projectStore?.writeThumbnail(image, for: project, replacing: true)
@@ -1518,7 +1570,8 @@ extension EditorModel {
                 originalRecording: openedOriginalRecording, landscapeRecording: openedLandscapeRecording,
                 timelineZoom: timelineZoom, playhead: currentTime, exportFolder: lastExportFolder,
                 podcast: podcast.map { .init(voice: $0.voice, avatar: $0.avatarMedia, picture: edits.picture?.media,
-                                             pictureTitle: edits.picture?.title) }
+                                             pictureTitle: edits.picture?.title, layout: edits.layout) },
+                captionsAligned: captionsAligned
             ))
             projectDirty = false
             return true

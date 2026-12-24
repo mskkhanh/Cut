@@ -31,6 +31,7 @@ struct ProjectSnapshot: Codable {
         let avatar: ProjectMedia?
         let picture: ProjectMedia?
         let pictureTitle: String?
+        var layout: PodcastLayout?
     }
 
     var version = 1
@@ -55,6 +56,8 @@ struct ProjectSnapshot: Codable {
     let playhead: Double
     let exportFolder: URL?
     var podcast: Podcast?
+    /// Older projects have rough word times.
+    var captionsAligned: Bool?
 }
 
 struct ProjectSummary: Identifiable {

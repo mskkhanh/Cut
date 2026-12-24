@@ -550,6 +550,9 @@ struct EditorView: View {
                         PlayerSurface(player: editor.player)
                             .frame(width: dimensions.width * scale, height: dimensions.height * scale)
                             .accessibilityLabel("Video Preview")
+                            .overlay {
+                                if editor.podcast != nil, !editor.isPreviewingRecording, !editor.busy { PodcastAvatarHandle(editor: editor) }
+                            }
                     } else if editor.source != nil {
                         Text("Empty timeline").foregroundStyle(.white.opacity(0.72))
                     } else {
@@ -742,6 +745,7 @@ struct EditorView: View {
                     .fixedSize()
                     .help("Minimum pause duration")
                 }
+                if editor.podcast != nil { PodcastControls(editor: editor) }
                 if let message = editor.pauseCutMessage {
                     Text(message).font(.system(size: 11)).foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)

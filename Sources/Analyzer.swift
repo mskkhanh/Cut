@@ -62,7 +62,9 @@ enum Analyzer {
         let model = resources.appendingPathComponent("ggml-large-v3-turbo-q5_0.bin")
         let threads = min(6, ProcessInfo.processInfo.activeProcessorCount)
         var arguments = ["-m", model.path, "-l", "vi", "-ojf",
-                         "-ml", "1", "-sow", "-sns", "-t", String(threads)]
+                         "-ml", "1", "-sow", "-sns", "-t", String(threads),
+                         // Word times from the audio itself. This does not work with flash attention.
+                         "-dtw", "large.v3.turbo", "-nfa"]
         let firstPass = ["-bs", "5"] + jobs.flatMap { ["-f", $0.wave.path, "-of", $0.prefix.path] }
         if MTLCreateSystemDefaultDevice()?.makeBuffer(length: 4096) == nil { arguments.append("-ng") }
         do {
@@ -73,8 +75,10 @@ enum Analyzer {
             _ = try await execute(executable, arguments: arguments + firstPass, in: folder)
         }
 
+        var onsets: [UUID: Double] = [:]
         var primary = try jobs.flatMap {
-            try decode($0.prefix, offset: $0.offset, within: source.bounds, speech: speech, proofreader: proofreader)
+            try decode($0.prefix, offset: $0.offset, within: source.bounds, speech: speech, proofreader: proofreader,
+                       onsets: &onsets)
         }
 
         await report("Checking Vietnamese spelling and diacritics…")
@@ -94,16 +98,65 @@ enum Analyzer {
             + secondJobs.flatMap { ["-f", $0.wave.path, "-of", $0.reviewPrefix.path] }
         _ = try await execute(executable, arguments: arguments + secondPass, in: folder)
         var secondary = try jobs.flatMap {
-            try decode($0.reviewPrefix, offset: $0.offset, within: source.bounds, speech: speech, proofreader: proofreader)
+            try decode($0.reviewPrefix, offset: $0.offset, within: source.bounds, speech: speech, proofreader: proofreader,
+                       onsets: &onsets)
         }
         if let ending {
             let isolated = try decode(ending.reviewPrefix, offset: ending.offset, within: source.bounds,
-                                      speech: speech, proofreader: proofreader)
+                                      speech: speech, proofreader: proofreader, onsets: &onsets)
             primary = confirmEnding(primary, against: isolated, end: source.bounds.end)
             secondary = confirmEnding(secondary, against: isolated, end: source.bounds.end)
         }
         let captions = reconcile(proofreader.reviewPhrases(primary), with: proofreader.reviewPhrases(secondary))
-        return Analysis(speech: speech, captions: captions, proofreader: proofreader)
+        return Analysis(speech: speech, captions: align(captions, to: onsets, speech: speech, inside: source.bounds),
+                        proofreader: proofreader)
+    }
+
+    /// Whisper's first word times are guesses that can be most of a second off, above all
+    /// around pauses. Each word starts where the audio has it and ends with the speech.
+    static func align(_ captions: [Caption], to onsets: [UUID: Double], speech: [Span], inside bounds: Span) -> [Caption] {
+        var aligned = captions
+        for index in aligned.indices {
+            let guess = index == 0 ? captions[0].span.start
+                : aligned[index - 1].span.start + captions[index].span.start - captions[index - 1].span.start
+            let earliest = index == 0 ? bounds.start : aligned[index - 1].span.start + 0.04
+            aligned[index].span.start = max(earliest, min(onsets[captions[index].id] ?? guess, bounds.end - 0.04))
+        }
+        for index in aligned.indices {
+            let start = aligned[index].span.start
+            let next = index + 1 < aligned.count ? aligned[index + 1].span.start : max(bounds.end, start + 0.04)
+            let spoken = speech.first { start >= $0.start - 0.2 && start < $0.end }
+            aligned[index].span.end = min(next, max(start + 0.12, spoken.map { $0.end + 0.12 } ?? start + 0.5))
+        }
+        return aligned
+    }
+
+    /// Gives captions the times of a newer analysis of the same audio. Their text and identity stay.
+    static func retime(_ captions: [Caption], from analysis: [Caption]) -> [Caption]? {
+        func words(_ captions: [Caption]) -> [String] { captions.map { VietnameseProofreader.withoutAccents($0.text.lowercased()) } }
+        let difference = words(analysis).difference(from: words(captions))
+        let gone = Set(difference.removals.map { change -> Int in if case .remove(let index, _, _) = change { index } else { -1 } })
+        let new = Set(difference.insertions.map { change -> Int in if case .insert(let index, _, _) = change { index } else { -1 } })
+        let matches = Array(zip(captions.indices.filter { !gone.contains($0) }, analysis.indices.filter { !new.contains($0) }))
+        guard let first = matches.first, let last = matches.last, matches.count * 10 >= captions.count * 7 else { return nil }
+
+        var result = captions
+        for (old, fresh) in matches { result[old].span = analysis[fresh].span }
+        for index in captions.indices where gone.contains(index) {
+            // A changed word keeps its place between the two nearest words that match.
+            let before = matches.last { $0.0 < index }, after = matches.first { $0.0 > index }
+            if let before, let after {
+                let start = analysis[before.1].span.end, room = max(0, analysis[after.1].span.start - start)
+                let count = Double(after.0 - before.0 - 1), place = Double(index - before.0 - 1)
+                result[index].span = Span(start: start + room * place / count, end: start + room * (place + 1) / count)
+                if room / count < 0.04 { return nil }
+            } else {
+                let edge = before == nil ? first : last
+                let shift = analysis[edge.1].span.start - captions[edge.0].span.start
+                result[index].span = Span(start: max(0, captions[index].span.start + shift), end: max(0.04, captions[index].span.end + shift))
+            }
+        }
+        return result
     }
 
     private static func crowdedEnding(_ captions: [Caption], end: Double) -> Bool {
@@ -189,7 +242,7 @@ enum Analyzer {
     }
 
     private static func decode(_ prefix: URL, offset: Double, within bounds: Span, speech: [Span],
-                               proofreader: VietnameseProofreader) throws -> [Caption] {
+                               proofreader: VietnameseProofreader, onsets: inout [UUID: Double]) throws -> [Caption] {
         let bytes = try Data(contentsOf: prefix.appendingPathExtension("json"))
         // JSON can contain split byte-level Whisper tokens. Repair UTF-8 for token
         // metadata, while the segment text already contains the joined bytes.
@@ -206,15 +259,25 @@ enum Analyzer {
             let probabilities = (segment.tokens ?? []).filter { !$0.text.hasPrefix("[_") }.map(\.p)
             let confidence = probabilities.isEmpty ? 1 : probabilities.reduce(0, +) / Double(probabilities.count)
 
+            // The model hears a word about 0.08 s after it starts.
+            let onset = segment.tokens?.first { !$0.text.hasPrefix("[_") && ($0.t_dtw ?? -1) >= 0 }
+                .map { offset + Double($0.t_dtw ?? 0) / 100 - 0.08 }
+
             for (index, word) in words.enumerated() {
                 let text = String(word).trimmingCharacters(in: .punctuationCharacters.union(.symbols))
                 guard !text.isEmpty else { continue }
                 let span = Span(start: start + Double(index) * step, end: start + Double(index + 1) * step)
+                let heard = index == 0 ? onset : nil
                 guard let clipped = span.intersection(bounds),
-                      speech.contains(where: { span.end > $0.start - 0.32 && span.start < $0.end + 0.32 }) else {
+                      speech.contains(where: {
+                          span.end > $0.start - 0.32 && span.start < $0.end + 0.32
+                              || heard.map { [span = $0] in $0 > span.start - 0.1 && $0 < span.end } == true
+                      }) else {
                     continue
                 }
-                captions.append(proofreader.review(Caption(text: text, span: clipped, confidence: confidence)))
+                let caption = proofreader.review(Caption(text: text, span: clipped, confidence: confidence))
+                onsets[caption.id] = heard
+                captions.append(caption)
             }
         }
 
@@ -278,6 +341,7 @@ enum Analyzer {
         struct Token: Decodable {
             var text: String
             var p: Double
+            var t_dtw: Int?
         }
     }
 }

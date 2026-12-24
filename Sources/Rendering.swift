@@ -91,10 +91,11 @@ struct VideoEdit {
     init(source: SourceVideo, timeline: CutTimeline, captions: [Caption], size: OutputSize, framing: Framing,
          music: [MusicClip] = [], captionStyle: SubtitleStyle = .outline, filter: VideoFilter = .original,
          recordings: [UUID: SourceVideo] = [:],
-         podcast: PodcastScene? = nil, picture: PodcastPicture? = nil) throws {
+         podcast: PodcastScene? = nil, picture: PodcastPicture? = nil,
+         layout: PodcastLayout = PodcastLayout()) throws {
         let edit = AVMutableComposition()
         let renderSize = size.dimensions(for: source.originalOutputDimensions)
-        let art = try podcast.map { try PodcastArt(size: renderSize, avatar: $0.avatar, background: picture?.image) }
+        let art = try podcast.map { try PodcastArt(size: renderSize, avatar: $0.avatar, background: picture?.image, layout: layout) }
         let clips = try timeline.continuousClips.map { clip in
             guard let id = clip.recordingID else { return (clip, source) }
             guard let recording = recordings[id] else { throw CutError.message("A recorded clip is unavailable.") }
@@ -332,8 +333,8 @@ final class WordCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
         if let word = instruction.caption(at: time),
            let overlay = label(word.text, width: size.width, style: style) {
             let motion = style.animation(elapsed: time - word.span.start, duration: word.span.duration, width: size.width)
-            let bottom = max(size.height * (size.height > size.width ? 0.22 : 0.18),
-                             instruction.podcast?.art.captionBottom ?? 0)
+            let place = instruction.podcast?.art.captionPlace
+                ?? CGPoint(x: size.width / 2, y: size.height * (size.height > size.width ? 0.22 : 0.18))
             var layer = overlay.transformed(by: CGAffineTransform(scaleX: motion.scale, y: motion.scale))
             if motion.opacity < 1 {
                 layer = layer.applyingFilter("CIColorMatrix", parameters: [
@@ -341,8 +342,8 @@ final class WordCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                 ])
             }
             let centered = layer.transformed(by: CGAffineTransform(
-                translationX: ((size.width - layer.extent.width) / 2).rounded(),
-                y: (bottom + (overlay.extent.height - layer.extent.height) / 2 + motion.y).rounded()
+                translationX: (place.x - layer.extent.width / 2).rounded(),
+                y: (place.y + (overlay.extent.height - layer.extent.height) / 2 + motion.y).rounded()
             ))
             frame = centered.composited(over: frame)
         }
