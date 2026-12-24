@@ -17,6 +17,7 @@ struct EditingTimeline: View {
     @GestureState private var videoDrag: VideoDrag?
     private var scrollPosition = State<ScrollPosition>(initialValue: ScrollPosition())
     private var visibleStart = State<Double>(initialValue: 0)
+    private var voiceFiles = State<[URL]>(initialValue: [])
 
     private enum DraggedVideo: Equatable {
         case main(VideoSegment)
@@ -56,15 +57,29 @@ struct EditingTimeline: View {
         return HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: trackSpacing) {
                 Spacer().frame(height: rulerHeight)
-                if isPodcast { trackLabel("Background Picture", systemImage: "photo", height: musicHeight) }
+                if isPodcast {
+                    Button(action: editor.choosePicture) {
+                        trackLabel("Choose a background picture", systemImage: "photo", height: musicHeight)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(editor.busy)
+                }
                 Menu {
+                    if isPodcast {
+                        voiceChoices
+                        Divider()
+                    }
                     Toggle("Show Clip Titles", isOn: $showClipTitles)
                 } label: {
-                    trackLabel("Video Track 1", systemImage: "film", height: videoHeight)
+                    trackLabel(isPodcast ? "Choose a voice" : "Video Track 1", systemImage: "film", height: videoHeight)
+                        .contentShape(Rectangle())
                 }
-                .menuStyle(.borderlessButton)
+                .menuStyle(.button)
+                .buttonStyle(.plain)
                 .menuIndicator(.hidden)
                 .frame(height: videoHeight)
+                .help(isPodcast ? "Choose a voice" : "Video Track 1")
                 .accessibilityLabel("Video Track Options")
                 if showRecordings {
                     Image(systemName: "rectangle.stack")
@@ -76,15 +91,21 @@ struct EditingTimeline: View {
                         .help("Video Track 2")
                         .accessibilityLabel("Video Track 2")
                 }
-                if isPodcast { trackLabel("Voice", systemImage: "waveform", height: musicHeight) }
-                trackLabel("Music", systemImage: "music.note", height: musicHeight)
-                    .contentShape(Rectangle())
-                    .onTapGesture(count: 2, perform: editor.openMusicLibrary)
-                    .accessibilityAddTraits(.isButton)
-                    .accessibilityAction { editor.openMusicLibrary() }
-                    .help("Double-click to open the music library")
+                if isPodcast {
+                    voiceMenu {
+                        trackLabel("Choose a voice", systemImage: "waveform", height: musicHeight)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Choose a Voice")
+                }
+                Button(action: editor.openMusicLibrary) {
+                    trackLabel("Open the music library", systemImage: "music.note", height: musicHeight)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
             .frame(width: trackLabelWidth)
+            .onHover { if $0 { loadVoiceFiles() } }
 
             GeometryReader { proxy in
                 let zoom = EditorModel.limitedTimelineZoom(editor.timelineZoom * magnification)
@@ -141,6 +162,27 @@ struct EditingTimeline: View {
         .padding(.bottom, 12)
         .frame(height: lanesHeight + 21)
         .background(Color(nsColor: .windowBackgroundColor))
+        .onAppear(perform: loadVoiceFiles)
+    }
+
+    private func loadVoiceFiles() { voiceFiles.wrappedValue = Array(VoiceStore.local.readings().prefix(20)) }
+
+    @ViewBuilder private var voiceChoices: some View {
+        Section(editor.hasVoice ? "Replace the voice with" : "Add a voice") {
+            ForEach(voiceFiles.wrappedValue, id: \.self) { file in
+                Button(file.lastPathComponent) { editor.replaceVoice(with: file) }
+            }
+            Button("Choose File…", action: editor.chooseVoice)
+        }
+        .disabled(editor.busy)
+    }
+
+    private func voiceMenu(@ViewBuilder label: () -> some View) -> some View {
+        Menu { voiceChoices } label: { label() }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .help("Choose a voice from a list")
     }
 
     private func revealPlayhead(trackWidth: Double, viewport: Double) {
@@ -406,12 +448,12 @@ struct EditingTimeline: View {
                     .offset(x: span.start * scale)
                 }
                 .contextMenu {
-                    Button("Choose Another Voice…", action: editor.chooseVoice)
+                    voiceChoices
                     Button("Delete") { editor.select(.voice); editor.deleteSelection() }
                 }
             } else {
-                Button(action: editor.chooseVoice) { emptyLane("Add a voice") }
-                    .buttonStyle(.plain)
+                voiceMenu { emptyLane("Add a voice") }
+                    .onHover { if $0 { loadVoiceFiles() } }
                     .help("Click to choose, or drop an audio file here")
             }
         }

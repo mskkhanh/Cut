@@ -66,7 +66,7 @@ Bộ đọc dùng [VoxCPM2](https://github.com/OpenBMB/VoxCPM) ([bản 8-bit](ht
 - Bấm hoặc thả ảnh vào **Avatar** và **Picture**. Cut tìm khuôn mặt, cắt avatar thành hình tròn ở góc phải dưới và dùng Picture làm nền. Hai ảnh được giữ lại cho lần sau.
 - Sóng quanh avatar vẽ từ chính âm thanh: vạch thấp ở dưới là giọng trầm, càng lên trên càng cao. Bấm phát để xem trước.
 - Chọn cỡ 16:9 cho YouTube (1920 × 1080, mặc định), 9:16 cho Shorts, TikTok và Reels, 1:1 hoặc 4:5, rồi bấm **Create Video** hoặc **⌘↩** để mở trên timeline.
-- Timeline của podcast có thêm track hình nền và track giọng đọc. Bấm track trống để chọn tệp, hoặc thả tệp vào. Bấm một mục rồi nhấn **D** hay **Delete** để xóa. Thay giọng thì sóng và phụ đề được làm lại, còn hình và nhạc giữ nguyên.
+- Timeline của podcast có thêm track hình nền và track giọng đọc. Bấm track trống để chọn tệp, hoặc thả tệp vào. Bấm biểu tượng cuộn phim hay sóng âm ở đầu track để chọn giọng từ danh sách bản đọc. Bấm một mục rồi nhấn **D** hay **Delete** để xóa. Thay giọng thì sóng và phụ đề được làm lại, còn hình và nhạc giữ nguyên.
 - Thêm phụ đề, nhạc rồi bấm **Export** để xuất MP4.
 
 ## Tiêu chuẩn kiểm thử
