@@ -1,19 +1,17 @@
 import AppKit
+import AVFoundation
 import SwiftUI
 import UniformTypeIdentifiers
 
 @MainActor
 final class PublishingConnections: ObservableObject {
     @Published private(set) var youtube: PublishAccount<YouTubeLogin>?
-    @Published private(set) var tiktok: PublishAccount<String>?
     @Published private(set) var loadError: String?
 
     func load() {
         var errors: [String] = []
         do { youtube = try PublishingKeychain.read(.youtube) }
         catch { errors.append("YouTube: " + error.localizedDescription) }
-        do { tiktok = try PublishingKeychain.read(.tiktok) }
-        catch { errors.append("TikTok: " + error.localizedDescription) }
         loadError = errors.isEmpty ? nil : errors.joined(separator: "\n")
     }
 
@@ -25,28 +23,10 @@ final class PublishingConnections: ObservableObject {
         youtube = account
     }
 
-    func connectTikTok(_ token: String) async throws {
-        let account = try await TikTokAPI().account(token)
-        try Task.checkCancellation()
-        try PublishingKeychain.save(account, for: .tiktok)
-        tiktok = account
-    }
-
     func disconnect(_ destination: PublishDestination) throws {
         try PublishingKeychain.remove(destination)
         if destination == .youtube { youtube = nil }
-        if destination == .tiktok { tiktok = nil }
     }
-
-    func accountName(for destination: PublishDestination) -> String? {
-        switch destination {
-        case .youtube: youtube?.name
-        case .tiktok: tiktok?.name
-        default: nil
-        }
-    }
-
-    static let tiktokStudio = URL(string: "https://www.tiktok.com/tiktokstudio/upload")!
 }
 
 struct PublishingSetup: View {
@@ -55,7 +35,6 @@ struct PublishingSetup: View {
     private var googleFile = State<String?>(initialValue: nil)
     private var googleClient = State<YouTubeCredentials?>(initialValue: nil)
     private var chooseFile = State<Bool>(initialValue: false)
-    private var tiktokToken = State<String>(initialValue: "")
     private var error = State<String?>(initialValue: nil)
     private var operation = State<Task<Void, Never>?>(initialValue: nil)
 
@@ -64,7 +43,7 @@ struct PublishingSetup: View {
             Text("Channel Connections").font(.headline)
             youtube
             Divider()
-            tiktok
+            spotify
             if let message = error.wrappedValue ?? connections.loadError {
                 Text(message).foregroundStyle(.red).font(.caption)
                     .fixedSize(horizontal: false, vertical: true)
@@ -108,64 +87,48 @@ struct PublishingSetup: View {
                 HStack {
                     Text(account.name).textSelection(.enabled)
                     Spacer()
+                    Button("Reconnect") { run { try await connections.connectYouTube(account.credential.client) } }
+                        .help("Sign in again with the same Google client")
                     Button("Disconnect") { disconnect(.youtube) }
                 }
-            }
-            Text("Enable YouTube Data API v3 in Google Cloud, configure OAuth consent, then create a Desktop app OAuth client. Add your email as a test user if the project is in testing.")
-                .foregroundStyle(.secondary).font(.caption)
-                .fixedSize(horizontal: false, vertical: true)
-            Link("Open Google Cloud", destination: URL(string: "https://console.cloud.google.com/apis/credentials")!)
-                .font(.caption)
-            HStack(spacing: 7) {
-                Button("Import OAuth JSON…") { chooseFile.wrappedValue = true }
-                Text(googleFile.wrappedValue ?? "").lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
-                Spacer(minLength: 0)
-                Button("Connect") {
-                    guard let client = googleClient.wrappedValue else { return }
-                    run {
-                        try await connections.connectYouTube(client)
-                        googleFile.wrappedValue = nil
-                        googleClient.wrappedValue = nil
+            } else {
+                Text("Enable YouTube Data API v3 in Google Cloud, configure OAuth consent, then create a Desktop app OAuth client. Publish the app to production in Google Cloud. In testing, Google ends the sign-in after 7 days.")
+                    .foregroundStyle(.secondary).font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+                Link("Open Google Cloud", destination: URL(string: "https://console.cloud.google.com/apis/credentials")!)
+                    .font(.caption)
+                HStack(spacing: 7) {
+                    Button("Import OAuth JSON…") { chooseFile.wrappedValue = true }
+                    Text(googleFile.wrappedValue ?? "").lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                    Button("Connect") {
+                        guard let client = googleClient.wrappedValue else { return }
+                        run {
+                            try await connections.connectYouTube(client)
+                            googleFile.wrappedValue = nil
+                            googleClient.wrappedValue = nil
+                        }
                     }
+                    .accessibilityLabel("Connect YouTube")
+                    .disabled(googleClient.wrappedValue == nil)
                 }
-                .accessibilityLabel("Connect YouTube")
-                .disabled(googleClient.wrappedValue == nil)
             }
         }
         .disabled(operation.wrappedValue != nil)
     }
 
-    private var tiktok: some View {
+    private var spotify: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label("TikTok Inbox", systemImage: "tray.and.arrow.down").fontWeight(.semibold)
-            if let account = connections.tiktok {
-                HStack {
-                    Text(account.name).textSelection(.enabled)
-                    Spacer()
-                    Button("Disconnect") { disconnect(.tiktok) }
-                }
-            }
-            Text("Enter a user access token from an approved TikTok developer app with video.upload and user.info.basic. Review the draft in your TikTok Inbox to post it. Replace the token here when it expires.")
+            Label("Spotify", systemImage: "waveform").fontWeight(.semibold)
+            Text("Spotify does not let other apps upload. Cut saves the sound, copies the title and opens the upload page, where you sign in. For Apple Podcasts, the show there must use the RSS feed from Spotify.")
                 .foregroundStyle(.secondary).font(.caption)
                 .fixedSize(horizontal: false, vertical: true)
-            Link("TikTok Developer Setup",
-                 destination: URL(string: "https://developers.tiktok.com/docs/en/content-posting-api-get-started-upload-content")!)
-                .font(.caption)
             HStack {
-                SecureField("User access token", text: tiktokToken.projectedValue)
-                Button("Connect") {
-                    let token = tiktokToken.wrappedValue
-                    run {
-                        try await connections.connectTikTok(token)
-                        tiktokToken.wrappedValue = ""
-                    }
-                }
-                .accessibilityLabel("Connect TikTok")
-                .disabled(tiktokToken.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Link("Open Spotify", destination: URL(string: "https://creators.spotify.com")!)
+                Link("Open Apple Podcasts Connect", destination: URL(string: "https://podcastsconnect.apple.com")!)
             }
-            Link("Open TikTok Studio", destination: PublishingConnections.tiktokStudio).font(.caption)
+            .font(.caption)
         }
-        .disabled(operation.wrappedValue != nil)
     }
 
     private func disconnect(_ destination: PublishDestination) {
@@ -188,23 +151,32 @@ struct PublishingSetup: View {
     }
 }
 
-struct PublishRequest: Identifiable {
-    let id = UUID()
-    let destination: PublishDestination
+struct PublishRequest {
+    let project: UUID
+    var plan: PublishPlan
     let files: [URL]
     let youtube: PublishAccount<YouTubeLogin>?
-    let tiktok: PublishAccount<String>?
+    var title: String?
+    /// The thumbnail for a wide podcast video.
+    let cover: URL?
+    let youtubeFile: URL?
+    var spotifyFile: URL?
 }
 
 struct PublishSheet: View {
     @Environment(\.dismiss) private var dismiss
     let request: PublishRequest
-    let openStudioAfterDismissal: (URL) -> Void
+    let destination: PublishDestination
+    let titleChanged: (String) -> Void
+    let openSpotifyAfterDismissal: (URL) -> Void
     private var selected: State<URL>
     private var title: State<String>
     private var description = State<String>(initialValue: "")
     private var tags = State<String>(initialValue: "")
     private var visibility = State<YouTubeVisibility>(initialValue: .private)
+    private var podcasts = State<(shows: [YouTubeAPI.Podcast], canAdd: Bool)?>(initialValue: nil)
+    private var podcast = State<YouTubeAPI.Podcast?>(initialValue: nil)
+    private var podcastError = State<String?>(initialValue: nil)
     private var forChildren = State<Bool?>(initialValue: nil)
     private var confirmsGuidelines = State<Bool>(initialValue: false)
     private var operation = State<Task<Void, Never>?>(initialValue: nil)
@@ -213,12 +185,15 @@ struct PublishSheet: View {
     private var receipt = State<String?>(initialValue: nil)
     private var link = State<URL?>(initialValue: nil)
 
-    init(request: PublishRequest, openStudioAfterDismissal: @escaping (URL) -> Void) {
+    init(request: PublishRequest, destination: PublishDestination, titleChanged: @escaping (String) -> Void,
+         openSpotifyAfterDismissal: @escaping (URL) -> Void) {
         self.request = request
-        self.openStudioAfterDismissal = openStudioAfterDismissal
-        let file = request.files[0]
+        self.destination = destination
+        self.titleChanged = titleChanged
+        self.openSpotifyAfterDismissal = openSpotifyAfterDismissal
+        let file = (destination == .youtube ? request.youtubeFile : nil) ?? request.files[0]
         selected = State(initialValue: file)
-        title = State(initialValue: String(file.deletingPathExtension().lastPathComponent.prefix(100)))
+        title = State(initialValue: String((request.title ?? file.deletingPathExtension().lastPathComponent).prefix(100)))
     }
 
     var body: some View {
@@ -234,7 +209,13 @@ struct PublishSheet: View {
                 Text(message).foregroundStyle(.red).font(.caption)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if operation.wrappedValue != nil {
+            if operation.wrappedValue != nil, destination == .spotify {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Spacer()
+                    Button("Cancel") { operation.wrappedValue?.cancel() }
+                }
+            } else if operation.wrappedValue != nil {
                 HStack(spacing: 10) {
                     ProgressView(value: percent.wrappedValue)
                     Text(percent.wrappedValue.formatted(.percent.precision(.fractionLength(0)))).monospacedDigit()
@@ -246,9 +227,9 @@ struct PublishSheet: View {
                 HStack {
                     Spacer()
                     if receipt.wrappedValue != nil {
-                        Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+                        Button(request.plan.hasNext ? "Next" : "Done") { dismiss() }.keyboardShortcut(.defaultAction)
                     } else {
-                        Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
+                        Button(request.plan.hasNext ? "Skip" : "Close") { dismiss() }.keyboardShortcut(.cancelAction)
                         Button(actionLabel, action: submit).disabled(!ready)
                     }
                 }
@@ -259,33 +240,80 @@ struct PublishSheet: View {
         .buttonStyle(CutButtonStyle())
         .textFieldStyle(.roundedBorder)
         .interactiveDismissDisabled(operation.wrappedValue != nil)
+        .onExitCommand {
+            // Escape must not stop an upload.
+            if operation.wrappedValue == nil { dismiss() }
+            else if destination == .spotify { operation.wrappedValue?.cancel() }
+        }
+        .onChange(of: title.wrappedValue) { _, value in titleChanged(value) }
         .onDisappear { operation.wrappedValue?.cancel() }
+        .task { await loadPodcasts() }
+    }
+
+    private static let lastPodcast = "youtubePodcast"
+
+    private func loadPodcasts() async {
+        guard destination == .youtube, let connection = request.youtube else { return }
+        do {
+            let found = try await YouTubeAPI().podcasts(connection: connection)
+            podcasts.wrappedValue = found
+            let last = UserDefaults.standard.string(forKey: Self.lastPodcast)
+            if found.canAdd { podcast.wrappedValue = found.shows.first { $0.id == last } }
+        } catch where Task.isCancelled {
+        } catch { podcastError.wrappedValue = publishingMessage(error) }
+    }
+
+    @ViewBuilder private var podcastPicker: some View {
+        if let found = podcasts.wrappedValue {
+            if found.shows.isEmpty {
+                HStack {
+                    Text("Podcast")
+                    Spacer()
+                    Link("Create a podcast in YouTube Studio", destination: URL(string: "https://studio.youtube.com")!).font(.caption)
+                }
+            } else {
+                Picker("Podcast", selection: podcast.projectedValue) {
+                    Text("None").tag(nil as YouTubeAPI.Podcast?)
+                    ForEach(found.shows) { show in Text(show.title).tag(show as YouTubeAPI.Podcast?) }
+                }
+                .disabled(!found.canAdd)
+                if !found.canAdd {
+                    Text("To add videos to a podcast, open Export → Connections… and click Reconnect.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        } else if let message = podcastError.wrappedValue {
+            Text(message).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        } else {
+            HStack {
+                Text("Podcast")
+                Spacer()
+                ProgressView().controlSize(.mini)
+            }
+        }
     }
 
     private var heading: String {
-        switch request.destination {
+        switch destination {
         case .youtube: "Upload to YouTube"
-        case .tiktok: "Send to TikTok Inbox"
-        default: "Open TikTok Studio"
+        default: "New Spotify Episode"
         }
     }
 
     private var actionLabel: String {
-        switch request.destination {
+        switch destination {
         case .youtube: "Upload"
-        case .tiktok: "Send Draft"
-        default: "Open Studio"
+        default: "Open Spotify"
         }
     }
 
     private var ready: Bool {
-        switch request.destination {
+        switch destination {
         case .youtube:
             request.youtube != nil && forChildren.wrappedValue != nil
                 && confirmsGuidelines.wrappedValue
                 && youtubeDetails.issue == nil
-        case .tiktok: request.tiktok != nil
-        case .tiktokStudio: true
+        case .spotify: true
         case .local: false
         }
     }
@@ -306,14 +334,14 @@ struct PublishSheet: View {
                 Text(selected.wrappedValue.lastPathComponent)
                     .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
             }
-            if let account = request.destination == .youtube ? request.youtube?.name : request.tiktok?.name {
+            if destination == .youtube, let account = request.youtube?.name {
                 Label(account, systemImage: "person.crop.circle")
             }
-            if request.destination == .youtube {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Title").font(.caption)
-                    TextField("Video title", text: title.projectedValue).accessibilityLabel("Title")
-                }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Title").font(.caption)
+                TextField("Title", text: title.projectedValue).accessibilityLabel("Title")
+            }
+            if destination == .youtube {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Description").font(.caption)
                     TextField("Optional", text: description.projectedValue, axis: .vertical)
@@ -329,6 +357,7 @@ struct PublishSheet: View {
                     Text(issue).font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                podcastPicker
                 Picker("Visibility", selection: visibility.projectedValue) {
                     ForEach(YouTubeVisibility.allCases) { value in Text(value.rawValue.capitalized).tag(value) }
                 }
@@ -343,48 +372,63 @@ struct PublishSheet: View {
                 }
                 .toggleStyle(.checkbox)
                 .font(.caption)
-            } else if request.destination == .tiktok {
-                Text("Finish editing and post from the upload notification in your TikTok Inbox.")
-                    .font(.caption).foregroundStyle(.secondary)
             } else {
-                Text("Select the exported MP4 in TikTok Studio to upload it.")
+                Text("Cut saves the sound as M4A, copies this title and opens Spotify. Drop the file on the page, then paste the title. For a podcast, the cover is in Downloads.")
                     .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
+    }
+
+    private static func isWide(_ file: URL) async -> Bool {
+        guard let track = try? await AVURLAsset(url: file).loadTracks(withMediaType: .video).first,
+              let size = try? await track.load(.naturalSize) else { return false }
+        return size.width > size.height
     }
 
     private func submit() {
         guard ready else { return }
         let file = selected.wrappedValue
-        if request.destination == .tiktokStudio {
-            openStudioAfterDismissal(file)
-            dismiss()
+        error.wrappedValue = nil
+        if destination == .spotify {
+            run {
+                let sound = try await SpotifyEpisode.saveSound(of: file)
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(title.wrappedValue, forType: .string)
+                openSpotifyAfterDismissal(sound)
+                dismiss()
+            }
             return
         }
-        error.wrappedValue = nil
         percent.wrappedValue = 0
         let report: @Sendable (Double) -> Void = { value in
             Task { @MainActor in
                 if operation.wrappedValue != nil { percent.wrappedValue = max(percent.wrappedValue, value) }
             }
         }
-        if request.destination == .youtube, let connection = request.youtube, let audience = forChildren.wrappedValue {
+        if destination == .youtube, let connection = request.youtube, let audience = forChildren.wrappedValue {
             let post = YouTubePost(snippet: youtubeDetails,
                                    status: .init(privacyStatus: visibility.wrappedValue, selfDeclaredMadeForKids: audience))
+            let show = podcast.wrappedValue
+            UserDefaults.standard.set(show?.id, forKey: Self.lastPodcast)
             run {
                 let video = try await YouTubeAPI().upload(file: file, post: post, connection: connection, progress: report)
                 link.wrappedValue = video.url
                 let detail = video.status?.privacyStatus.map { " Visibility: \($0.capitalized)." } ?? ""
                 receipt.wrappedValue = "YouTube received the video." + detail
-            }
-        } else if request.destination == .tiktok, let connection = request.tiktok {
-            run {
-                switch try await TikTokAPI().upload(file: file, connection: connection, progress: report) {
-                case .inInbox:
-                    receipt.wrappedValue = "TikTok sent the draft to your Inbox. Open the notification to finish posting."
-                case .processing(let reference):
-                    receipt.wrappedValue = "TikTok received the file and is preparing the draft. Check your Inbox. Reference: \(reference)"
+                // The video is on YouTube by now, so a problem below must not look like a failed upload.
+                var problems: [String] = []
+                if let cover = request.cover, await Self.isWide(file) {
+                    do { try await YouTubeAPI().setThumbnail(cover, for: video, connection: connection) }
+                    catch { problems.append(publishingMessage(error) + " The picture is in Downloads.") }
                 }
+                if let show {
+                    do {
+                        try await YouTubeAPI().add(video, to: show, connection: connection)
+                        receipt.wrappedValue = "YouTube received the video and added it to \(show.title)." + detail
+                    } catch { problems.append(publishingMessage(error) + " Add it in YouTube Studio.") }
+                }
+                if !problems.isEmpty { self.error.wrappedValue = problems.joined(separator: "\n") }
             }
         }
     }
@@ -394,7 +438,7 @@ struct PublishSheet: View {
             defer { operation.wrappedValue = nil }
             do { try await action() }
             catch where Task.isCancelled {
-                self.error.wrappedValue = "Upload canceled. Check the platform before retrying."
+                if destination != .spotify { self.error.wrappedValue = "Upload canceled. Check the platform before retrying." }
             } catch {
                 self.error.wrappedValue = publishingMessage(error)
             }

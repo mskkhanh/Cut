@@ -71,6 +71,9 @@ private struct ShortcutSettings: View {
             .padding(12)
         }
         .onDisappear(perform: editor.stop)
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
+            if let window = note.object as? NSWindow, window === editor.window { editor.stop() }
+        }
     }
 
     private func row(_ command: CutCommand) -> some View {
@@ -90,15 +93,22 @@ private final class ShortcutEditor: ObservableObject {
     @Published private(set) var editing: CutCommand?
     @Published var message: String?
     private var monitor: Any?
+    private(set) weak var window: NSWindow?
     private let store = ShortcutStore.shared
 
     func start(_ command: CutCommand) {
         stop()
+        guard let window = NSApp.keyWindow else { return }
+        self.window = window
         message = nil
         editing = command
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            MainActor.assumeIsolated { self?.receive(event, for: command) }
-            return nil
+            let captured = MainActor.assumeIsolated {
+                guard let self, let window = self.window, window.isKeyWindow, event.window === window else { return false }
+                self.receive(event, for: command)
+                return true
+            }
+            return captured ? nil : event
         }
     }
 
@@ -108,7 +118,9 @@ private final class ShortcutEditor: ObservableObject {
             message = "Use a letter, number, symbol or Space."
             return
         }
-        if let other = store.conflict(shortcut, for: command) {
+        if let reserved = shortcut.reservedFor {
+            message = "\(shortcut.label) is already used for \(reserved)."
+        } else if let other = store.conflict(shortcut, for: command) {
             message = "\(shortcut.label) is already used for \(other.title)."
         } else {
             store.set(shortcut, for: command)
@@ -120,6 +132,7 @@ private final class ShortcutEditor: ObservableObject {
     func stop() {
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
+        window = nil
         editing = nil
     }
 }

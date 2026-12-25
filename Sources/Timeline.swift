@@ -3,10 +3,12 @@ import Foundation
 
 enum CutError: LocalizedError {
     case message(String)
+    case recordingAreaUnavailable
 
     var errorDescription: String? {
         switch self {
         case .message(let text): text
+        case .recordingAreaUnavailable: "The selected window closed. Select an area again."
         }
     }
 }
@@ -37,6 +39,12 @@ struct Caption: Codable, Identifiable, Sendable {
     var confidence: Double = 1
     var needsReview = false
     var suggestions: [String] = []
+    /// Nil in older transcripts. An empty string marks a recognized word without punctuation.
+    var trailingPunctuation: String?
+
+    static func trailingMarks(in text: String) -> String {
+        String(text.reversed().prefix(while: \.isPunctuation).reversed())
+    }
 }
 
 struct VideoSegment: Codable, Hashable, Sendable {
@@ -44,7 +52,7 @@ struct VideoSegment: Codable, Hashable, Sendable {
     var recordingID: UUID?
 }
 
-struct TimelineClip: Identifiable {
+struct TimelineClip: Identifiable, Equatable, Sendable {
     var id: VideoSegment { segment }
     let segment: VideoSegment
     let start: Double
@@ -78,18 +86,20 @@ struct CutTimeline: Sendable {
 
     let source: Span
     private let segments: [VideoSegment]
+    let clips: [TimelineClip]
+    let duration: Double
+    private(set) var blocks: [VideoBlock]
     var kept: [Span] { segments.filter { $0.recordingID == nil }.map(\.source) }
 
     init(source: Span, speech: [Span], minimumPause: Double?) {
-        self.source = source
         guard let minimumPause, !speech.isEmpty else {
-            segments = [VideoSegment(source: source)]
+            self.init(source: source, segments: [VideoSegment(source: source)])
             return
         }
 
         let ordered = speech.compactMap { $0.intersection(source) }.sorted { $0.start < $1.start }
         guard let first = ordered.first, let last = ordered.last else {
-            segments = [VideoSegment(source: source)]
+            self.init(source: source, segments: [VideoSegment(source: source)])
             return
         }
 
@@ -108,15 +118,18 @@ struct CutTimeline: Sendable {
         let end = source.end - speechEnd >= minimumPause
             ? min(source.end, speechEnd + Self.speechPadding) : source.end
         ranges.append(Span(start: currentStart, end: end))
-        segments = ranges.map { VideoSegment(source: $0) }
+        self.init(source: source, segments: ranges.map { VideoSegment(source: $0) })
     }
 
-    private init(source: Span, segments: [VideoSegment]) {
+    fileprivate init(source: Span, segments: [VideoSegment], blocks: [VideoBlock]? = nil) {
         self.source = source
         self.segments = segments
+        clips = Self.positioned(segments)
+        duration = clips.last?.end ?? 0
+        self.blocks = blocks ?? Self.separateBlocks(for: clips)
     }
 
-    var clips: [TimelineClip] {
+    private static func positioned(_ segments: [VideoSegment]) -> [TimelineClip] {
         var offset = 0.0
         return segments.map { segment in
             defer { offset += segment.source.duration }
@@ -135,12 +148,11 @@ struct CutTimeline: Sendable {
                 runs.append(segment)
             }
         }
-        return CutTimeline(source: source, segments: runs).clips
+        return Self.positioned(runs)
     }
 
     var continuousRanges: [Span] { continuousClips.filter { $0.recordingID == nil }.map(\.source) }
 
-    var duration: Double { segments.reduce(0) { $0 + $1.source.duration } }
     var shortenedBy: Double { max(0, source.duration - duration) }
     var cutCount: Int {
         let ranges = continuousRanges
@@ -151,13 +163,7 @@ struct CutTimeline: Sendable {
 
     func applying(_ edits: VideoEdits) -> Self {
         let minimum = 1.0 / 30 - 0.000001
-        let remaining = edits.deletions.reduce(kept) { ranges, deletion in
-            ranges.flatMap { range -> [Span] in
-                guard let overlap = range.intersection(deletion) else { return [range] }
-                return [Span(start: range.start, end: overlap.start),
-                        Span(start: overlap.end, end: range.end)].filter { $0.duration >= minimum }
-            }
-        }
+        let remaining = deleting(edits.deletions).kept
         let splits = edits.splits.sorted()
         let edited = remaining.flatMap { range -> [Span] in
             var start = range.start
@@ -172,15 +178,29 @@ struct CutTimeline: Sendable {
         return CutTimeline(source: source, segments: edited.map { VideoSegment(source: $0) })
     }
 
+    func deleting(_ deletions: [Span], recordingID: UUID? = nil) -> Self {
+        CutTimeline(source: source, segments: Self.deleting(deletions, from: segments, recordingID: recordingID))
+    }
+
+    fileprivate static func deleting(_ deletions: [Span], from segments: [VideoSegment], recordingID: UUID?) -> [VideoSegment] {
+        let minimum = 1.0 / 30 - 0.000001
+        return deletions.reduce(segments) { segments, deletion in
+            segments.flatMap { segment -> [VideoSegment] in
+                guard segment.recordingID == recordingID,
+                      let overlap = segment.source.intersection(deletion) else { return [segment] }
+                return [Span(start: segment.source.start, end: overlap.start),
+                        Span(start: overlap.end, end: segment.source.end)]
+                    .filter { $0.duration >= minimum }
+                    .map { VideoSegment(source: $0, recordingID: recordingID) }
+            }
+        }
+    }
+
     func insertionPosition(near position: Double, snapDistance: Double = 0) -> Double {
         let time = min(duration, max(0, position))
-        let clips = self.clips
-        let boundaries = clips.map(\.start) + [duration]
-        if let boundary = boundaries.min(by: { abs($0 - time) < abs($1 - time) }),
-           abs(boundary - time) <= snapDistance {
-            return boundary
-        }
-        guard let clip = clips.first(where: { $0.start <= time && time < $0.end }) else { return time }
+        let boundary = nearestBlockBoundary(to: time)
+        if abs(boundary - time) <= snapDistance { return boundary }
+        guard let clip = clip(at: time) else { return time }
         let frame = 1.0 / 30
         let aligned = clip.start + ((time - clip.start) / frame).rounded() * frame
         if aligned - clip.start < frame - 0.000001 { return clip.start }
@@ -198,12 +218,14 @@ struct CutTimeline: Sendable {
     }
 
     func movePosition(for segment: VideoSegment, near position: Double) -> Double? {
-        guard position.isFinite, let index = segments.firstIndex(of: segment) else { return nil }
-        let boundaries = clips.map(\.start) + [duration]
-        guard let target = boundaries.indices.min(by: {
-            abs(boundaries[$0] - position) < abs(boundaries[$1] - position)
-        }), target != index, target != index + 1 else { return nil }
-        return boundaries[target]
+        guard let block = blocks.first(where: { $0.segment == segment }) else { return nil }
+        return movePosition(for: block, near: position)
+    }
+
+    func movePosition(for block: VideoBlock, near position: Double) -> Double? {
+        guard position.isFinite else { return nil }
+        let target = nearestBlockBoundary(to: position)
+        return target == block.start || target == block.end ? nil : target
     }
 
     func inserting(_ recording: CutTimeline, id: UUID, at point: VideoInsertionPoint) -> Self {
@@ -264,7 +286,13 @@ struct CutTimeline: Sendable {
     }
 
     func clip(at outputTime: Double) -> TimelineClip? {
-        clips.first { $0.start <= outputTime && outputTime < $0.end }
+        guard outputTime >= 0, outputTime < duration else { return nil }
+        var lower = 0, upper = clips.count
+        while lower < upper {
+            let middle = (lower + upper) / 2
+            if clips[middle].end <= outputTime { lower = middle + 1 } else { upper = middle }
+        }
+        return clips[lower]
     }
 
     func splitPoint(at outputTime: Double) -> Double? {
@@ -324,13 +352,17 @@ struct CutTimeline: Sendable {
                 guard let overlap = original.span.intersection(clip.source), overlap.duration >= 0.009 else { continue }
                 let words = original.text.split(whereSeparator: \.isWhitespace)
                 guard !words.isEmpty else { continue }
-                let length = overlap.duration / Double(words.count)
-                for (index, word) in words.enumerated() {
+                let start = clip.start + overlap.start - clip.source.start
+                let frames = Int(((start + overlap.duration) * 30).rounded() - (start * 30).rounded())
+                let count = min(words.count, max(1, frames))
+                let length = overlap.duration / Double(count)
+                for index in 0..<count {
                     var caption = original
-                    caption.text = String(word)
+                    caption.text = words[(index * words.count / count)..<((index + 1) * words.count / count)].joined(separator: " ")
+                    if index < count - 1 || overlap.end < original.span.end { caption.trailingPunctuation = nil }
                     caption.span = Span(
-                        start: clip.start + overlap.start - clip.source.start + Double(index) * length,
-                        end: clip.start + overlap.start - clip.source.start + Double(index + 1) * length
+                        start: start + Double(index) * length,
+                        end: start + Double(index + 1) * length
                     )
                     mapped.append(caption)
                 }
@@ -342,11 +374,15 @@ struct CutTimeline: Sendable {
     func captionsAt30FPS(_ captions: [Caption]) -> [Caption] {
         let frameRate = 30.0
         let frameCount = Int(ceil(duration * frameRate))
+        guard frameCount > 0 else { return [] }
         var result: [Caption] = []
         var nextFrame = 0
         for var caption in remap(captions).sorted(by: { $0.span.start < $1.span.start }) {
-            let firstFrame = max(nextFrame, Int((caption.span.start * frameRate).rounded()))
-            guard firstFrame < frameCount else { break }
+            if nextFrame == frameCount, let last = result.indices.last {
+                result[last].text += " " + caption.text
+                continue
+            }
+            let firstFrame = min(frameCount - 1, max(nextFrame, Int((caption.span.start * frameRate).rounded())))
             let endFrame = min(frameCount, max(firstFrame + 1, Int((caption.span.end * frameRate).rounded())))
             if let previous = result.indices.last {
                 result[previous].span.end = min(result[previous].span.end, Double(firstFrame) / frameRate)
@@ -356,6 +392,174 @@ struct CutTimeline: Sendable {
             nextFrame = firstFrame + 1
         }
         return result
+    }
+}
+
+/// A timeline tile covers a contiguous range of output clips. Media consumers use `clips`.
+struct VideoBlock: Identifiable, Sendable {
+    var id: VideoSegment { segment }
+    let segment: VideoSegment
+    let start: Double
+    let end: Double
+    let indices: Range<Int>
+    let material: VideoMaterialRange?
+    var duration: Double { end - start }
+    var isCombined: Bool { indices.count > 1 }
+    var recordingID: UUID? { isCombined ? nil : segment.recordingID }
+
+    init(clips: [TimelineClip], indices: Range<Int>, material: VideoMaterialRange? = nil) {
+        segment = clips[indices.lowerBound].segment
+        start = clips[indices.lowerBound].start
+        end = clips[indices.upperBound - 1].end
+        self.indices = indices
+        self.material = material
+    }
+}
+
+struct VideoMaterialPoint: Sendable {
+    let part: Int
+    var time: Double? = nil
+}
+
+struct VideoMaterialRange: Sendable {
+    let group: Int
+    let start: VideoMaterialPoint
+    let end: VideoMaterialPoint
+}
+
+enum VideoTrackLayout: Codable {
+    // A presentation-only edit on the legacy replay. Its media stays byte-for-byte the same.
+    case combined
+    case arranged([Group])
+
+    struct Group: Codable, Equatable {
+        // Every part is bounded by a manual edit. The pause mask is applied during projection.
+        var parts: [VideoSegment]
+        var joined: Bool
+
+        func slice(from start: VideoMaterialPoint, to end: VideoMaterialPoint) -> Self {
+            let limit = end.part + (end.time == nil ? 0 : 1)
+            var result = Array(parts[start.part..<limit])
+            if let time = start.time, !result.isEmpty { result[0].source.start = time }
+            if let time = end.time, let last = result.indices.last { result[last].source.end = time }
+            return Group(parts: result.filter { $0.source.duration > 0.000001 }, joined: joined)
+        }
+
+        func partition(_ range: VideoMaterialRange) -> (before: Self, inside: Self, after: Self) {
+            (slice(from: .init(part: 0), to: range.start),
+             slice(from: range.start, to: range.end),
+             slice(from: range.end, to: .init(part: parts.count)))
+        }
+
+        func point(in segment: VideoSegment, at time: Double) -> VideoMaterialPoint? {
+            guard let index = parts.firstIndex(where: {
+                $0.recordingID == segment.recordingID && $0.source.intersection(segment.source) == segment.source
+            }) else { return nil }
+            return VideoMaterialPoint(part: index, time: time == parts[index].source.start ? nil : time)
+        }
+
+        func deleting(_ spans: [Span], recordingID: UUID?) -> Self {
+            Group(parts: CutTimeline.deleting(spans, from: parts, recordingID: recordingID), joined: joined)
+        }
+
+        static func placing(_ group: Self, in groups: inout [Self], at index: Int, point: VideoMaterialPoint) {
+            let target = groups[index]
+            groups.replaceSubrange(index...index, with: [
+                target.slice(from: .init(part: 0), to: point), group,
+                target.slice(from: point, to: .init(part: target.parts.count))
+            ].filter { !$0.parts.isEmpty })
+        }
+    }
+}
+
+extension CutTimeline {
+    func combined() -> Self {
+        guard clips.count > 1 else { return self }
+        var result = self
+        result.blocks = [VideoBlock(clips: clips, indices: clips.indices)]
+        return result
+    }
+
+    func separated() -> Self {
+        var result = self
+        result.blocks = Self.separateBlocks(for: clips)
+        return result
+    }
+
+    private static func separateBlocks(for clips: [TimelineClip]) -> [VideoBlock] {
+        clips.indices.map { VideoBlock(clips: clips, indices: $0..<($0 + 1)) }
+    }
+
+    func projecting(_ groups: [VideoTrackLayout.Group]) -> Self {
+        let kept = self.kept
+        var projected: [VideoSegment] = []
+        var tiles: [(Range<Int>, VideoMaterialRange)] = []
+        for (groupIndex, group) in groups.enumerated() {
+            let first = projected.count
+            var boundaries: [VideoMaterialPoint] = []
+            for (index, part) in group.parts.enumerated() {
+                if part.recordingID != nil {
+                    projected.append(part)
+                    boundaries.append(.init(part: index))
+                    continue
+                }
+                var lower = 0, upper = kept.count
+                while lower < upper {
+                    let middle = (lower + upper) / 2
+                    if kept[middle].end <= part.source.start { lower = middle + 1 } else { upper = middle }
+                }
+                var firstPiece = true
+                for span in kept[lower...] {
+                    guard span.start < part.source.end else { break }
+                    guard let overlap = part.source.intersection(span) else { continue }
+                    projected.append(VideoSegment(source: overlap))
+                    boundaries.append(.init(part: index, time: firstPiece ? nil : overlap.start))
+                    firstPiece = false
+                }
+            }
+            guard first < projected.count else { continue }
+            let end = VideoMaterialPoint(part: group.parts.count)
+            if group.joined {
+                tiles.append((first..<projected.count, .init(group: groupIndex, start: .init(part: 0), end: end)))
+            } else {
+                boundaries[0] = .init(part: 0)
+                boundaries.append(end)
+                for index in first..<projected.count {
+                    tiles.append((index..<(index + 1), .init(group: groupIndex,
+                        start: boundaries[index - first], end: boundaries[index - first + 1])))
+                }
+            }
+        }
+        let clips = Self.positioned(projected)
+        return Self(source: source, segments: projected, blocks: tiles.map {
+            VideoBlock(clips: clips, indices: $0.0, material: $0.1)
+        })
+    }
+
+    func block(at time: Double) -> VideoBlock? {
+        TimelineLookup.hit(time, in: blocks, start: \.start, end: \.end).map { blocks[$0] }
+    }
+
+    func blockSplitTime(at time: Double) -> Double? {
+        let frame = 1.0 / 30
+        let aligned = (time / frame).rounded() * frame
+        let exactSeam = clip(at: time).map { abs($0.start - time) < 0.000001 } == true
+        let split = exactSeam ? time : aligned
+        guard let block = block(at: split), split - block.start >= frame - 0.000001,
+              block.end - split >= frame - 0.000001 else { return nil }
+        return split
+    }
+
+    func materialPosition(at time: Double, in groups: [VideoTrackLayout.Group]) -> (Int, VideoMaterialPoint)? {
+        guard let block = block(at: time), let range = block.material, let clip = clip(at: time) else { return nil }
+        if time == block.start { return (range.group, range.start) }
+        let sourceTime = clip.source.start + (time - clip.start)
+        return groups[range.group].point(in: clip.segment, at: sourceTime).map { (range.group, $0) }
+    }
+
+    private func nearestBlockBoundary(to time: Double) -> Double {
+        guard let block = block(at: max(0, time)) else { return duration }
+        return time - block.start <= block.end - time ? block.start : block.end
     }
 }
 
@@ -392,6 +596,16 @@ enum OutputSize: String, Codable, CaseIterable, Identifiable, Sendable {
 
     var label: String { "\(Int(dimensions.width)) × \(Int(dimensions.height))" }
     var menuLabel: String { self == .original ? "Original" : "\(label) · \(ratio)" }
+
+    var suggestedUse: String? {
+        switch self {
+        case .fullHD: "TikTok, Reels, YouTube Shorts"
+        case .square: "Facebook, Instagram posts"
+        case .portrait: "Facebook, Instagram feed"
+        case .landscape: "YouTube, Spotify video"
+        case .hd, .original: nil
+        }
+    }
     var shortLabel: String {
         switch self {
         case .fullHD: "1080"
@@ -413,8 +627,59 @@ func cutClock(_ time: Double) -> String {
     return String(format: "%02d:%02d", elapsed / 60, elapsed % 60)
 }
 
+func removedPausesMessage(_ seconds: Double) -> String {
+    let elapsed: String
+    if seconds < 60 {
+        elapsed = seconds.formatted(.number.precision(.fractionLength(2)).locale(Locale(identifier: "en_US"))) + " s"
+    } else {
+        let total = Int(seconds.rounded())
+        let minutesAndSeconds = "\(total / 60 % 60) min \(total % 60) s"
+        elapsed = total >= 3_600 ? "\(total / 3_600) h " + minutesAndSeconds : minutesAndSeconds
+    }
+    return "Removed \(elapsed) of pauses from the original."
+}
+
+enum TimelineLookup {
+    private static func lowerBound(_ count: Int, where precedes: (Int) -> Bool) -> Int {
+        var lower = 0, upper = count
+        while lower < upper {
+            let middle = (lower + upper) / 2
+            if precedes(middle) { lower = middle + 1 } else { upper = middle }
+        }
+        return lower
+    }
+
+    // Intervals must be ordered, with both starts and ends ascending.
+    static func visible<Element>(_ elements: [Element], from lower: Double, to upper: Double,
+                                  start: KeyPath<Element, Double>, end: KeyPath<Element, Double>) -> Range<Int> {
+        let first = lowerBound(elements.count) { elements[$0][keyPath: end] <= lower }
+        let last = lowerBound(elements.count) { elements[$0][keyPath: start] < upper }
+        return first..<max(first, last)
+    }
+
+    static func hit<Element>(_ time: Double, in elements: [Element],
+                              start: KeyPath<Element, Double>, end: KeyPath<Element, Double>) -> Int? {
+        let index = lowerBound(elements.count) { elements[$0][keyPath: end] <= time }
+        guard index < elements.count, elements[index][keyPath: start] <= time else { return nil }
+        return index
+    }
+
+    static func nearest<Element>(_ time: Double, in elements: [Element], at timestamp: KeyPath<Element, Double>) -> Int? {
+        guard !elements.isEmpty, time.isFinite else { return nil }
+        let next = lowerBound(elements.count) { elements[$0][keyPath: timestamp] < time }
+        if next == 0 { return 0 }
+        if next < elements.count, elements[next][keyPath: timestamp] - time < time - elements[next - 1][keyPath: timestamp] {
+            return next
+        }
+        let last = next - 1
+        let previous = elements[last][keyPath: timestamp]
+        if last == 0 || elements[last - 1][keyPath: timestamp] < previous { return last }
+        return lowerBound(last) { elements[$0][keyPath: timestamp] < previous }
+    }
+}
+
 enum SubtitleStyle: String, Codable, CaseIterable, Identifiable, Sendable {
-    case outline, yellow, shadow, pop, slide
+    case outline, yellow, shadow, pop, slide, sentence
 
     var id: Self { self }
     var label: String {
@@ -424,6 +689,7 @@ enum SubtitleStyle: String, Codable, CaseIterable, Identifiable, Sendable {
         case .shadow: "Shadow"
         case .pop: "Pop"
         case .slide: "Slide Up"
+        case .sentence: "Sentence"
         }
     }
 

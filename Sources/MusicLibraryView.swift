@@ -3,86 +3,58 @@ import AVFoundation
 import SwiftUI
 import UniformTypeIdentifiers
 
-private enum MusicFilter: Hashable, Identifiable {
-    case archive, youtube, all, favorites, local, style(String)
-
-    var id: Self { self }
-    var title: String {
-        switch self {
-        case .archive: "Internet Archive"
-        case .youtube: "YouTube Audio Library"
-        case .all: "All Tracks"
-        case .favorites: "Favorites"
-        case .local: "Local Files"
-        case .style(let title): title
-        }
-    }
-    var icon: String {
-        switch self {
-        case .archive: "tray.full"
-        case .youtube: "play.rectangle"
-        case .all: "music.note.list"
-        case .favorites: "star"
-        case .local: "arrow.down.circle"
-        case .style: "music.note"
-        }
-    }
-}
-
 struct MusicLibraryView: View {
     @ObservedObject var editor: EditorModel
     @ObservedObject var library: MusicLibraryModel
 
     var body: some View {
         let songs = library.results
-        let youtube = library.filter == .youtube
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 searchField
                 Button(action: library.toggleFavorites) {
-                    Image(systemName: library.filter == .favorites ? "star.fill" : "star")
+                    Image(systemName: library.favoritesOnly ? "star.fill" : "star")
                         .font(.system(size: 11))
                 }
                 .buttonStyle(CutButtonStyle(iconOnly: true))
-                .help(library.filter == .favorites ? "Back to previous category" : "Open favorites")
+                .help(library.favoritesOnly ? "Show all tracks" : "Show favorites")
                 .accessibilityLabel("Favorites")
-                .accessibilityAddTraits(library.filter == .favorites ? .isSelected : [])
-                Button(action: library.chooseLocalFile) {
+                .accessibilityAddTraits(library.favoritesOnly ? .isSelected : [])
+                Button(action: library.chooseLocalFiles) {
                     Image(systemName: "folder.badge.plus").font(.system(size: 11))
                 }
                 .buttonStyle(CutButtonStyle(iconOnly: true))
-                .help(youtube ? "Import files downloaded from YouTube Studio" : "Import music from this Mac")
-                .accessibilityLabel(youtube ? "Import YouTube Audio" : "Import Audio")
+                .help("Add music from this Mac")
+                .accessibilityLabel("Add Music")
                 .disabled(library.working)
-            }
-            if youtube {
-                Link(destination: MusicLibrary.youtubeAudioLibrary) {
-                    Label("Open Studio", systemImage: "arrow.up.right")
-                        .lineLimit(1)
-                }
-                .buttonStyle(CutButtonStyle())
-                .accessibilityLabel("Open YouTube Studio")
-                .help("Open YouTube Audio Library in your browser")
             }
 
             if let error = library.error {
                 Text(error).foregroundStyle(.red).font(.system(size: 11)).fixedSize(horizontal: false, vertical: true)
             }
-            if songs.isEmpty {
-                Text(youtube && library.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                     ? "Import MP3s downloaded from YouTube Studio."
-                     : "No matching tracks.")
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    LazyVStack(spacing: 4) {
-                        ForEach(songs) { song in songRow(song) }
+            Group {
+                if library.songs.isEmpty {
+                    VStack(spacing: 8) {
+                        Text("Add music from this Mac.").foregroundStyle(.secondary)
+                        Button("Add Music…", action: library.chooseLocalFiles)
+                            .buttonStyle(CutButtonStyle())
+                            .disabled(library.working)
+                    }
+                } else if songs.isEmpty {
+                    Text(library.favoritesOnly && !library.songs.contains { library.favorites.contains($0.id) }
+                         ? "No favorites yet." : "No matching tracks.")
+                        .foregroundStyle(.secondary)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 4) {
+                            ForEach(songs) { song in songRow(song) }
+                        }
                     }
                 }
-                .frame(maxHeight: .infinity)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .onDrop(of: [.fileURL], isTargeted: nil, perform: library.dropFiles)
         }
         .controlSize(.small)
         .onChange(of: songs.map(\.id)) { _, visibleIDs in
@@ -102,29 +74,15 @@ struct MusicLibraryView: View {
 
     private var searchField: some View {
         HStack(spacing: 3) {
-            Menu {
-                ForEach(library.filters) { filter in
-                    Button {
-                        library.selectFilter(filter)
-                    } label: {
-                        Label(filter.title, systemImage: library.filter == filter ? "checkmark" : filter.icon)
-                    }
-                }
-            } label: {
-                Image(systemName: library.filter.icon)
-                    .font(.system(size: 11))
-                    .frame(width: 17, height: 20)
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .accessibilityLabel("Music Library")
-            .accessibilityValue(library.filter.title)
-            .help("Music Library · \(library.filter.title)")
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 11))
+                .foregroundStyle(.gray)
+                .frame(width: 17, height: 20)
+                .accessibilityHidden(true)
 
-            TextField("Search tracks or artists", text: $library.query)
+            TextField("Search tracks", text: $library.query)
                 .textFieldStyle(.plain)
-                .accessibilityLabel("Search tracks or artists")
+                .accessibilityLabel("Search tracks")
             if library.working { ProgressView().controlSize(.mini) }
         }
         .padding(.leading, 4)
@@ -139,7 +97,6 @@ struct MusicLibraryView: View {
         let withVideo = editor.musicPreviewID == song.id
         let playing = withVideo ? editor.isPlaying : selected && library.isAuditionPlaying
         let favorite = library.favorites.contains(song.id)
-        let details = [song.artist, song.style, song.duration.map { cutClock($0) } ?? ""].filter { !$0.isEmpty }
         return HStack(spacing: 8) {
             Button {
                 if withVideo {
@@ -156,14 +113,16 @@ struct MusicLibraryView: View {
                                 : selected ? "Resume preview of \(song.title)" : "Preview \(song.title)")
             .disabled(library.working && !selected)
             VStack(alignment: .leading, spacing: 3) {
-                Text(song.title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(song.title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                    if let duration = library.durations[song.id] {
+                        Text(cutClock(duration)).font(.system(size: 10).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                    }
+                }
                 if selected {
                     auditionPositionControls(withVideo: withVideo)
-                } else {
-                    Text(details.joined(separator: " · "))
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -188,16 +147,16 @@ struct MusicLibraryView: View {
                 Image(systemName: favorite ? "star.fill" : "star").font(.system(size: 11))
             }
             .accessibilityLabel(favorite ? "Unfavorite \(song.title)" : "Favorite \(song.title)")
-            Button { library.downloadAndInsert(song, into: editor) } label: {
+            Button { library.insert(song, into: editor) } label: {
                 if library.workingSong == song.id {
                     ProgressView().controlSize(.mini)
                 } else {
-                    Image(systemName: song.isLocal ? "plus" : "arrow.down.to.line").font(.system(size: 11))
+                    Image(systemName: "plus").font(.system(size: 11))
                 }
             }
-            .accessibilityLabel(song.isLocal ? "Add \(song.title)" : "Download and add \(song.title)")
-            .help(song.isLocal ? "Add from the start and loop to the end" : "Download, add from the start and loop to the end")
-            .disabled(library.working || (song.isLocal && editor.duration <= 0))
+            .accessibilityLabel("Add \(song.title)")
+            .help("Add from the start and loop to the end")
+            .disabled(library.working || editor.busy || editor.duration <= 0)
         }
         .buttonStyle(CutButtonStyle(iconOnly: true))
         .padding(.horizontal, 7)
@@ -234,55 +193,60 @@ struct MusicLibraryView: View {
 
 @MainActor
 final class MusicLibraryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
-    @Published fileprivate var filter = MusicFilter.archive
+    @Published private(set) var favoritesOnly = false
     @Published var query = ""
     @Published private(set) var favorites = Set(UserDefaults.standard.stringArray(forKey: "favoriteMusic") ?? [])
         .compactMap { URL(string: $0) }.reduce(into: Set<URL>()) { $0.insert($1) }
     @Published private(set) var songs: [LibrarySong] = []
+    @Published private(set) var durations: [URL: Double] = [:]
     @Published private(set) var auditionedSong: LibrarySong?
     @Published private(set) var isAuditionPlaying = false
     @Published private(set) var workingSong: URL?
     @Published private(set) var working = false
     @Published var error: String?
     private var player: AVAudioPlayer?
-    private var operation: Task<Void, Never>?
+    private var durationTask: Task<Void, Never>?
     private var auditionID: UUID?
-    private var previousFilter = MusicFilter.archive
-    private var removedArchiveSongs = Set(UserDefaults.standard.stringArray(forKey: "removedArchiveMusic") ?? [])
 
     var auditionPosition: Double { player?.currentTime ?? 0 }
     var auditionDuration: Double { player?.duration ?? 0 }
 
-    fileprivate var filters: [MusicFilter] {
-        [.archive, .youtube, .all, .favorites, .local] + Set(songs.compactMap { $0.download == nil ? nil : $0.style })
-            .sorted(by: { $0.localizedStandardCompare($1) == .orderedAscending }).map(MusicFilter.style)
-    }
-
     var results: [LibrarySong] {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         return songs.filter { song in
-            let matchesGroup: Bool
-            switch filter {
-            case .all: matchesGroup = true
-            case .archive: matchesGroup = song.download != nil
-            case .youtube: matchesGroup = song.source == MusicLibrary.youtubeAudioLibrary
-            case .favorites: matchesGroup = favorites.contains(song.id)
-            case .local: matchesGroup = song.isLocal
-            case .style(let style): matchesGroup = song.style == style
-            }
-            return matchesGroup && (text.isEmpty || song.title.localizedStandardContains(text) || song.artist.localizedStandardContains(text))
+            (!favoritesOnly || favorites.contains(song.id)) && (text.isEmpty || song.title.localizedStandardContains(text))
         }
     }
 
     func load() {
-        guard let resources = Bundle.main.resourceURL else { return }
         do {
-            let archive = try MusicLibrary.archive(in: resources)
-                .filter { !removedArchiveSongs.contains($0.id.absoluteString) }
-            songs = try archive + MusicLibrary.imported(from: .youtube) + MusicLibrary.imported()
+            songs = try MusicLibrary.imported()
+            loadDurations()
         } catch {
             self.error = "Could not open the music library. \(error.localizedDescription)"
         }
+    }
+
+    private func loadDurations() {
+        durationTask?.cancel()
+        let ids = Set(songs.map(\.id))
+        durations = durations.filter { ids.contains($0.key) }
+        let pending = songs.map(\.id).filter { durations[$0] == nil }
+        guard !pending.isEmpty else { return }
+        durationTask = Task.detached(priority: .utility) { [weak self] in
+            for url in pending {
+                guard !Task.isCancelled else { return }
+                if let duration = (try? await AVURLAsset(url: url).load(.duration))?.seconds,
+                   duration.isFinite, duration >= 0 {
+                    await self?.setDuration(duration, for: url)
+                }
+            }
+        }
+    }
+
+    private func setDuration(_ duration: Double, for url: URL) {
+        guard !Task.isCancelled, songs.contains(where: { $0.id == url }) else { return }
+        durations[url] = duration
     }
 
     func favorite(_ song: LibrarySong) {
@@ -299,61 +263,73 @@ final class MusicLibraryModel: NSObject, ObservableObject, AVAudioPlayerDelegate
         if auditionedSong?.id == song.id { stop() }
         do {
             try MusicLibrary.trashStoredCopy(of: song)
-            if song.download != nil {
-                removedArchiveSongs.insert(song.id.absoluteString)
-                UserDefaults.standard.set(removedArchiveSongs.sorted(), forKey: "removedArchiveMusic")
-            }
             if favorites.remove(song.id) != nil { saveFavorites() }
             songs.removeAll { $0.id == song.id }
+            durations.removeValue(forKey: song.id)
             error = nil
         } catch {
             self.error = "Could not remove the track. \(error.localizedDescription)"
         }
     }
 
-    fileprivate func selectFilter(_ filter: MusicFilter) {
-        guard filter != self.filter else { return }
-        if filter == .favorites { previousFilter = self.filter }
-        self.filter = filter
-    }
-
     func toggleFavorites() {
-        selectFilter(filter == .favorites ? previousFilter : .favorites)
+        favoritesOnly.toggle()
     }
 
-    func chooseLocalFile() {
-        let youtube = filter == .youtube
+    func chooseLocalFiles() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.audio]
         panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = youtube
-        if youtube { panel.directoryURL = .downloadsDirectory }
-        panel.prompt = "Import Audio"
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Add Music"
         guard panel.runModal() == .OK else { return }
         let urls = panel.urls
-        guard !urls.isEmpty else { return }
-        let source: MusicLibrary.ImportSource = youtube ? .youtube : .personal
-        perform {
-            var failures: [String] = []
-            for url in urls {
-                do {
-                    _ = try await MusicLibrary.importFile(url, from: source)
-                } catch {
-                    failures.append("\(url.lastPathComponent): \(error.localizedDescription)")
-                }
-            }
-            self.load()
-            self.selectFilter(youtube ? .youtube : .local)
-            if !failures.isEmpty { self.error = failures.joined(separator: "\n") }
-        }
+        perform { try await self.importFiles(urls) }
     }
 
-    func downloadAndInsert(_ song: LibrarySong, into editor: EditorModel) {
+    func dropFiles(_ providers: [NSItemProvider]) -> Bool {
+        guard !working, !providers.isEmpty else { return false }
+        let (stream, continuation) = AsyncStream<URL>.makeStream()
+        let group = DispatchGroup()
+        for provider in providers {
+            group.enter()
+            _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                if let url { continuation.yield(url) }
+                group.leave()
+            }
+        }
+        group.notify(queue: .main) { continuation.finish() }
+        perform {
+            var urls: [URL] = []
+            for await url in stream { urls.append(url) }
+            try await self.importFiles(urls)
+        }
+        return true
+    }
+
+    private func importFiles(_ urls: [URL]) async throws {
+        guard !urls.isEmpty else { throw CutError.message("Choose an audio file.") }
+        var failures: [String] = []
+        for url in urls {
+            do {
+                _ = try await MusicLibrary.importFile(url)
+            } catch {
+                failures.append("\(url.lastPathComponent): \(error.localizedDescription)")
+            }
+        }
+        if failures.count < urls.count {
+            favoritesOnly = false
+            query = ""
+            load()
+        }
+        if !failures.isEmpty { throw CutError.message(failures.joined(separator: "\n")) }
+    }
+
+    func insert(_ song: LibrarySong, into editor: EditorModel) {
         editor.stopMusicPreview()
         stop()
         let project = editor.projectID
         perform(song: song) {
-            try await MusicLibrary.ensureLocal(song)
             try await editor.addMusic(song, to: project)
         }
     }
@@ -384,8 +360,6 @@ final class MusicLibraryModel: NSObject, ObservableObject, AVAudioPlayerDelegate
         let request = UUID()
         auditionID = request
         perform(song: song) {
-            try await MusicLibrary.ensureLocal(song)
-            try Task.checkCancellation()
             guard self.auditionID == request, self.results.contains(where: { $0.id == song.id }) else { return }
             let audition = try AVAudioPlayer(contentsOf: song.url)
             audition.delegate = self
@@ -422,11 +396,10 @@ final class MusicLibraryModel: NSObject, ObservableObject, AVAudioPlayerDelegate
         working = true
         workingSong = song?.id
         error = nil
-        operation = Task {
+        Task {
             defer {
                 self.workingSong = nil
                 self.working = false
-                self.operation = nil
             }
             do {
                 try await action()

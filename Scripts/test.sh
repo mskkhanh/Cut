@@ -27,6 +27,9 @@ ffmpeg -hide_banner -loglevel error -y \
     -f lavfi -i 'sine=frequency=440:sample_rate=48000:duration=3' \
     -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest "$scratch/source-tone.mp4"
 
+ffmpeg -hide_banner -loglevel error -y -stream_loop -1 -i "$scratch/source-tone.mp4" -t 202 \
+    -vf scale=90:160 -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac "$scratch/combine-source.mp4"
+
 ffmpeg -hide_banner -loglevel error -y -f lavfi -i 'color=c=red:s=480x270:r=30:d=1.2' \
     -f lavfi -i 'sine=frequency=880:sample_rate=48000:duration=1.2' \
     -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest "$scratch/inserted-take.mp4"
@@ -50,7 +53,7 @@ ffmpeg -hide_banner -loglevel error -y -f lavfi -i 'sine=frequency=440:sample_ra
 
 xcrun swiftc -O -swift-version 5 -target arm64-apple-macosx15.0 \
     -module-cache-path "${CUT_TEST_MODULE_CACHE:-$scratch/swift-cache}" -enable-bare-slash-regex \
-    "$root"/Sources/{Timeline,Proofreading,Media,Music,Analyzer,Rendering,Presets,Projects,Publishing,YouTubeOAuth,RecordingFiles,RecordingCapture,AppRecording,AppWindows,AreaPicker,RecordingPreferences,Shortcuts,RecordingPanelGeometry,EditorModel,Voice,Podcast,PodcastLayout}.swift \
+    "$root"/Sources/{Timeline,Proofreading,Media,Music,Analyzer,Rendering,SentenceCaptions,Presets,Projects,Publishing,YouTubeOAuth,RecordingFiles,RecordingCapture,AppRecording,AppWindows,AreaPicker,RecordingPreferences,Shortcuts,RecordingPanelGeometry,RecordingToolbar,CutButtonStyle,EditorModel,Voice,Podcast,PodcastLayout}.swift \
     "$root"/Tests/{SelfTest,PublishingTest,RecordingTest,VoiceTest,PodcastTest}.swift -o "$scratch/SelfTest"
 CUT_TEST_PART=recording "$scratch/SelfTest" "$resources" "$scratch/fixture.mp4" "$scratch/source-no-audio.mp4" "$scratch" "$@" &
 recording=$!

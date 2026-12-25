@@ -141,7 +141,10 @@ enum Analyzer {
         guard let first = matches.first, let last = matches.last, matches.count * 10 >= captions.count * 7 else { return nil }
 
         var result = captions
-        for (old, fresh) in matches { result[old].span = analysis[fresh].span }
+        for (old, fresh) in matches {
+            result[old].span = analysis[fresh].span
+            if result[old].trailingPunctuation == nil { result[old].trailingPunctuation = analysis[fresh].trailingPunctuation }
+        }
         for index in captions.indices where gone.contains(index) {
             // A changed word keeps its place between the two nearest words that match.
             let before = matches.last { $0.0 < index }, after = matches.first { $0.0 > index }
@@ -264,8 +267,16 @@ enum Analyzer {
                 .map { offset + Double($0.t_dtw ?? 0) / 100 - 0.08 }
 
             for (index, word) in words.enumerated() {
-                let text = String(word).trimmingCharacters(in: .punctuationCharacters.union(.symbols))
-                guard !text.isEmpty else { continue }
+                let original = String(word)
+                let punctuation = Caption.trailingMarks(in: original)
+                let text = original.trimmingCharacters(in: .punctuationCharacters.union(.symbols))
+                guard !text.isEmpty else {
+                    if let last = captions.indices.last, !punctuation.isEmpty,
+                       start + Double(index) * step - captions[last].span.end < 0.25 {
+                        captions[last].trailingPunctuation = (captions[last].trailingPunctuation ?? "") + punctuation
+                    }
+                    continue
+                }
                 let span = Span(start: start + Double(index) * step, end: start + Double(index + 1) * step)
                 let heard = index == 0 ? onset : nil
                 guard let clipped = span.intersection(bounds),
@@ -275,7 +286,7 @@ enum Analyzer {
                       }) else {
                     continue
                 }
-                let caption = proofreader.review(Caption(text: text, span: clipped, confidence: confidence))
+                let caption = proofreader.review(Caption(text: text, span: clipped, confidence: confidence, trailingPunctuation: punctuation))
                 onsets[caption.id] = heard
                 captions.append(caption)
             }

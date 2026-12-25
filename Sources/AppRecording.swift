@@ -25,7 +25,7 @@ final class AppRecorder: NSObject, SCStreamOutput, SCStreamDelegate, MovieRecord
     @MainActor
     func start(app: NSRunningApplication, area: AppArea?, microphone: Bool, systemAudio: Bool, url: URL) async throws {
         var found = AppScene.current(of: app, area: area)
-        if found == nil, let bundle = app.bundleURL {
+        if found == nil, area == nil, let bundle = app.bundleURL {
             // The app runs without a visible window. Opening it again brings one back.
             _ = try? await NSWorkspace.shared.openApplication(at: bundle, configuration: .init())
             for _ in 0..<20 where found == nil {
@@ -34,11 +34,13 @@ final class AppRecorder: NSObject, SCStreamOutput, SCStreamDelegate, MovieRecord
             }
         }
         guard let scene = found else {
+            if area != nil { throw CutError.recordingAreaUnavailable }
             throw CutError.message("Open a window in \(app.localizedName ?? "the app"), then try again.")
         }
 
         let content = try await Self.content()
         guard let filter = Self.filter(for: scene, in: content) else {
+            if area != nil { throw CutError.recordingAreaUnavailable }
             throw CutError.message("The window closed before the recording started. Try again.")
         }
         let view = Self.pictureConfiguration(area: scene.area, scale: Double(filter.pointPixelScale), grows: area == nil)

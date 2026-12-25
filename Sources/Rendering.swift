@@ -89,14 +89,17 @@ struct VideoEdit {
     let audioMix: AVAudioMix?
 
     init(source: SourceVideo, timeline: CutTimeline, captions: [Caption], size: OutputSize, framing: Framing,
-         music: [MusicClip] = [], captionStyle: SubtitleStyle = .outline, filter: VideoFilter = .original,
+         music: [MusicClip] = [], captionStyle: SubtitleStyle = .outline, captionsApplied: Bool? = nil, filter: VideoFilter = .original,
          recordings: [UUID: SourceVideo] = [:],
          podcast: PodcastScene? = nil, picture: PodcastPicture? = nil,
          layout: PodcastLayout = PodcastLayout()) throws {
         let edit = AVMutableComposition()
         let renderSize = size.dimensions(for: source.originalOutputDimensions)
-        let art = try podcast.map { try PodcastArt(size: renderSize, avatar: $0.avatar, background: picture?.image, layout: layout) }
-        let clips = try timeline.continuousClips.map { clip in
+        let sentenceLayout = captionStyle == .sentence && (captionsApplied ?? !captions.isEmpty) ? SentenceLayout(size: renderSize) : nil
+        let art = try podcast.map {
+            try PodcastArt(size: renderSize, avatar: $0.avatar, background: picture?.image, layout: layout, sentence: sentenceLayout)
+        }
+        let clips = try (sentenceLayout == nil ? timeline.continuousClips : timeline.clips).map { clip in
             guard let id = clip.recordingID else { return (clip, source) }
             guard let recording = recordings[id] else { throw CutError.message("A recorded clip is unavailable.") }
             return (clip, recording)
@@ -110,7 +113,8 @@ struct VideoEdit {
         } else {
             audio = nil
         }
-        let words = timeline.captionsAt30FPS(captions)
+        let words = sentenceLayout == nil ? timeline.captionsAt30FPS(captions) : []
+        let spoken = sentenceLayout == nil ? [:] : Dictionary(grouping: captions.sorted { $0.span.start < $1.span.start }, by: \.recordingID)
         var videoTracks: [UUID?: AVMutableCompositionTrack] = [:]
         var instructions: [VideoInstruction] = []
         var destination = CMTime.zero
@@ -140,6 +144,7 @@ struct VideoEdit {
                 range: CMTimeRange(start: destination, duration: range.duration),
                 trackID: track.trackID, transform: media.transform, captions: words,
                 framing: framing, captionStyle: captionStyle, filter: filter,
+                sentenceLayout: sentenceLayout, sentences: sentenceLayout?.sentences(spoken[clip.recordingID] ?? [], in: clip) ?? [],
                 podcast: clip.recordingID == nil ? art.flatMap { art in
                     podcast.map { .init(art: art, wave: $0.wave, start: clip.source.start) }
                 } : nil
@@ -229,7 +234,13 @@ struct VideoEdit {
             }
         }
         defer { monitor.cancel() }
-        try await exporter.export(to: staged, as: .mp4)
+        try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            try await exporter.export(to: staged, as: .mp4)
+        } onCancel: {
+            exporter.cancelExport()
+        }
+        try Task.checkCancellation()
         let error = staged.withUnsafeFileSystemRepresentation { oldPath in
             output.withUnsafeFileSystemRepresentation { newPath -> Int32 in
                 guard let oldPath, let newPath else { return EINVAL }
@@ -256,6 +267,8 @@ final class VideoInstruction: NSObject, AVVideoCompositionInstructionProtocol, @
     let framing: Framing
     let captionStyle: SubtitleStyle
     let filter: VideoFilter
+    let sentenceLayout: SentenceLayout?
+    let sentences: [CaptionSentence]
     let podcast: Podcast?
 
     struct Podcast {
@@ -264,11 +277,14 @@ final class VideoInstruction: NSObject, AVVideoCompositionInstructionProtocol, @
         /// Where the clip starts in the recording.
         let start: Double
 
-        func frame(at time: Double) -> CIImage? { art.frame(bars: wave.bars(at: PodcastWave.frame(at: start + time))) }
+        func frame(at clipTime: Double) -> CIImage? {
+            art.frame(bars: wave.bars(at: PodcastWave.frame(at: start + clipTime)))
+        }
     }
 
     init(range: CMTimeRange, trackID: CMPersistentTrackID, transform: CGAffineTransform,
          captions: [Caption], framing: Framing, captionStyle: SubtitleStyle, filter: VideoFilter,
+         sentenceLayout: SentenceLayout? = nil, sentences: [CaptionSentence] = [],
          podcast: Podcast? = nil) {
         timeRange = range
         self.trackID = trackID
@@ -277,6 +293,8 @@ final class VideoInstruction: NSObject, AVVideoCompositionInstructionProtocol, @
         self.framing = framing
         self.captionStyle = captionStyle
         self.filter = filter
+        self.sentenceLayout = sentenceLayout
+        self.sentences = sentences
         self.podcast = podcast
         requiredSourceTrackIDs = [NSNumber(value: trackID)]
     }
@@ -301,6 +319,7 @@ final class WordCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
     private let context = CIContext(options: [.cacheIntermediates: false])
     private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
     private let labels = NSCache<NSString, CIImage>()
+    private let sentencePictures = SentencePictureCache()
 
     override init() {
         super.init()
@@ -330,11 +349,16 @@ final class WordCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
         var frame = filtered.composited(over: CIImage(color: .black).cropped(to: bounds)).cropped(to: bounds)
         let time = request.compositionTime.seconds
         let style = instruction.captionStyle
-        if let word = instruction.caption(at: time),
-           let overlay = label(word.text, width: size.width, style: style) {
+        let area = instruction.podcast?.art.captionArea
+            ?? CGRect(x: 0, y: size.height * (size.height > size.width ? 0.22 : 0.18), width: size.width, height: 0)
+        if let layout = instruction.sentenceLayout {
+            if let sentence = CaptionSentence.active(in: instruction.sentences, at: time),
+               let pictures = sentencePictures.picture(sentence, layout: layout, context: context, colorSpace: colorSpace) {
+                frame = pictures.image(at: time, during: sentence.span).composited(over: frame)
+            }
+        } else if let word = instruction.caption(at: time),
+           let overlay = label(word.text, width: size.width, availableWidth: area.width, style: style) {
             let motion = style.animation(elapsed: time - word.span.start, duration: word.span.duration, width: size.width)
-            let place = instruction.podcast?.art.captionPlace
-                ?? CGPoint(x: size.width / 2, y: size.height * (size.height > size.width ? 0.22 : 0.18))
             var layer = overlay.transformed(by: CGAffineTransform(scaleX: motion.scale, y: motion.scale))
             if motion.opacity < 1 {
                 layer = layer.applyingFilter("CIColorMatrix", parameters: [
@@ -342,8 +366,8 @@ final class WordCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                 ])
             }
             let centered = layer.transformed(by: CGAffineTransform(
-                translationX: (place.x - layer.extent.width / 2).rounded(),
-                y: (place.y + (overlay.extent.height - layer.extent.height) / 2 + motion.y).rounded()
+                translationX: (area.midX - layer.extent.width / 2).rounded(),
+                y: (area.minY + (overlay.extent.height - layer.extent.height) / 2 + motion.y).rounded()
             ))
             frame = centered.composited(over: frame)
         }
@@ -372,8 +396,8 @@ final class WordCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
                                                         y: (size.height - scaled.extent.height) / 2))
     }
 
-    private func label(_ text: String, width: CGFloat, style: SubtitleStyle) -> CIImage? {
-        let key = "\(Int(width))|\(style.rawValue)|\(text)" as NSString
+    private func label(_ text: String, width: CGFloat, availableWidth: CGFloat, style: SubtitleStyle) -> CIImage? {
+        let key = "\(Int(width))|\(Int(availableWidth))|\(style.rawValue)|\(text)" as NSString
         if let cached = labels.object(forKey: key) { return cached }
 
         let textColor = style == .yellow ? CGColor(red: 1, green: 0.83, blue: 0.19, alpha: 1)
@@ -393,8 +417,9 @@ final class WordCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
         }
 
         var fontSize = width * 0.074
-        let padding = width * 0.035
-        let maxTextWidth = width * 0.90 - padding * 2
+        let padding = availableWidth * 0.035
+        let maxLabelWidth = availableWidth * (availableWidth < width && style == .pop ? 0.85 : 0.90)
+        let maxTextWidth = maxLabelWidth - padding * 2
         let initialWidth = CTLineGetTypographicBounds(makeLine(size: fontSize), nil, nil, nil)
         if initialWidth > maxTextWidth { fontSize *= maxTextWidth / initialWidth }
         let line = makeLine(size: fontSize)

@@ -18,7 +18,7 @@ struct RecordingResult {
 }
 
 enum RecordingFiles {
-    private static var defaultFolder: URL { URL.moviesDirectory.appendingPathComponent("Cut Recordings", isDirectory: true) }
+    static var defaultFolder: URL { URL.moviesDirectory.appendingPathComponent("Cut Recordings", isDirectory: true) }
 
     static func prepareFolder(_ folder: URL = defaultFolder) throws -> URL {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

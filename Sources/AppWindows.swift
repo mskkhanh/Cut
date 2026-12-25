@@ -68,7 +68,8 @@ struct AppScene: Equatable {
     let area: CGRect
 
     init?(windows: [AppWindow], area: AppArea?, displays: [(id: CGDirectDisplayID, frame: CGRect)]) {
-        if let area, let window = windows.first(where: { $0.id == area.window }) {
+        if let area {
+            guard let window = windows.first(where: { $0.id == area.window }) else { return nil }
             source = .window(window.id)
             self.area = area.rect(in: window.frame.size)
         } else if windows.count == 1 {

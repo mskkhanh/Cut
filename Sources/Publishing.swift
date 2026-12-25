@@ -1,13 +1,40 @@
+import AVFoundation
+import Darwin
 import Foundation
 import Security
 
 enum PublishDestination: String, CaseIterable, Identifiable {
     case local = "Save Locally"
     case youtube = "YouTube"
-    case tiktok = "TikTok Inbox"
-    case tiktokStudio = "TikTok Studio"
+    case spotify = "Spotify"
 
     var id: Self { self }
+}
+
+struct PublishPlan {
+    private var remaining: [PublishDestination]
+
+    init(youtubeConnected: Bool, youtube: Bool = true, spotify: Bool = true) {
+        remaining = []
+        if youtubeConnected && youtube { remaining.append(.youtube) }
+        if spotify { remaining.append(.spotify) }
+    }
+
+    var current: PublishDestination? { remaining.first }
+    var hasNext: Bool { remaining.count > 1 }
+
+    mutating func advance() {
+        if !remaining.isEmpty { remaining.removeFirst() }
+    }
+
+    static func youtubeFile(in files: [URL], jobs: [VideoExportJob], sourceSize: CGSize?) -> URL? {
+        files.first { file in
+            guard let job = jobs.first(where: { $0.url == file }),
+                  job.size != .original || sourceSize != nil else { return false }
+            let size = job.size.dimensions(for: sourceSize)
+            return size.width * 9 == size.height * 16
+        } ?? files.first
+    }
 }
 
 struct PublishingError: LocalizedError {
@@ -140,11 +167,6 @@ private struct PublishingHTTP {
         return (data, try http(response))
     }
 
-    func upload(_ request: URLRequest, bytes: Data, progress: @escaping @Sendable (Double) -> Void) async throws -> HTTPURLResponse {
-        let (_, response) = try await session.upload(for: request, from: bytes, delegate: PublishTransfer(report: progress))
-        return try http(response)
-    }
-
     private func http(_ response: URLResponse) throws -> HTTPURLResponse {
         guard let http = response as? HTTPURLResponse else {
             throw PublishingError("The service returned an invalid response.")
@@ -182,7 +204,10 @@ private extension URLRequest {
 }
 
 struct YouTubeAPI {
-    static let scopes = ["https://www.googleapis.com/auth/youtube.upload", "https://www.googleapis.com/auth/youtube.readonly"]
+    private static let uploadScopes = ["https://www.googleapis.com/auth/youtube.upload", "https://www.googleapis.com/auth/youtube.readonly"]
+    /// Needed to add a video to a podcast. Connections from earlier versions do not have it.
+    private static let podcastScope = "https://www.googleapis.com/auth/youtube"
+    static let scopes = uploadScopes + [podcastScope]
     private let http: PublishingHTTP
 
     init(session: URLSession? = nil) {
@@ -193,6 +218,8 @@ struct YouTubeAPI {
         let access_token: String
         let refresh_token: String?
         let scope: String?
+
+        var scopes: Set<String>? { scope.map { Set($0.split(separator: " ").map(String.init)) } }
     }
 
     private func token(client: YouTubeCredentials, form: [String: String]) async throws -> Token {
@@ -211,8 +238,8 @@ struct YouTubeAPI {
               !token.access_token.isEmpty else {
             throw PublishingError("Google authorization failed (HTTP \(response.statusCode)). Check your OAuth client or reconnect YouTube.")
         }
-        if let scope = token.scope, !Set(Self.scopes).isSubset(of: Set(scope.split(separator: " ").map(String.init))) {
-            throw PublishingError("Reconnect YouTube and grant both requested permissions.")
+        if let scopes = token.scopes, !scopes.isSuperset(of: Self.uploadScopes) {
+            throw PublishingError("Reconnect YouTube and grant all requested permissions.")
         }
         return token
     }
@@ -228,6 +255,84 @@ struct YouTubeAPI {
         let channel = try await account(token.access_token)
         return PublishAccount(id: channel.id, name: channel.snippet.title,
                               credential: YouTubeLogin(client: client, refreshToken: refresh))
+    }
+
+    private func refresh(_ login: YouTubeLogin) async throws -> Token {
+        try await token(client: login.client, form: ["grant_type": "refresh_token", "refresh_token": login.refreshToken])
+    }
+
+    struct Podcast: Identifiable, Hashable {
+        let id: String
+        let title: String
+    }
+
+    /// The podcasts of the channel, and whether this connection may add videos to them.
+    func podcasts(connection: PublishAccount<YouTubeLogin>) async throws -> (shows: [Podcast], canAdd: Bool) {
+        struct Page: Decodable {
+            struct Playlist: Decodable {
+                struct Snippet: Decodable { let title: String }
+                struct Status: Decodable { let podcastStatus: String? }
+                let id: String
+                let snippet: Snippet
+                let status: Status?
+            }
+            let items: [Playlist]?
+            let nextPageToken: String?
+        }
+        let token = try await refresh(connection.credential)
+        var shows: [Podcast] = [], next: String?
+        repeat {
+            var url = URLComponents(string: "https://www.googleapis.com/youtube/v3/playlists")!
+            url.queryItems = [.init(name: "part", value: "snippet,status"), .init(name: "mine", value: "true"),
+                              .init(name: "maxResults", value: "50")] + (next.map { [.init(name: "pageToken", value: $0)] } ?? [])
+            var request = URLRequest(url: url.url!)
+            request.authorize(token.access_token)
+            let (data, response) = try await http.data(request)
+            guard response.statusCode == 200 else {
+                throw PublishingError("Could not read your podcasts (HTTP \(response.statusCode)).")
+            }
+            let page = try JSONDecoder().decode(Page.self, from: data)
+            shows += (page.items ?? []).filter { $0.status?.podcastStatus == "enabled" }.map { Podcast(id: $0.id, title: $0.snippet.title) }
+            next = page.nextPageToken
+        } while next != nil
+        return (shows, token.scopes?.contains(Self.podcastScope) ?? true)
+    }
+
+    func add(_ video: Video, to podcast: Podcast, connection: PublishAccount<YouTubeLogin>) async throws {
+        struct Item: Encodable {
+            struct Snippet: Encodable {
+                struct Resource: Encodable {
+                    let kind = "youtube#video"
+                    let videoId: String
+                }
+                let playlistId: String
+                let resourceId: Resource
+            }
+            let snippet: Snippet
+        }
+        var request = URLRequest(url: URL(string: "https://www.googleapis.com/youtube/v3/playlistItems?part=snippet")!)
+        try request.setJSON(Item(snippet: .init(playlistId: podcast.id, resourceId: .init(videoId: video.id))))
+        request.authorize(try await refresh(connection.credential).access_token)
+        let (_, response) = try await http.data(request)
+        guard (200..<300).contains(response.statusCode) else {
+            throw PublishingError("YouTube did not add the video to the podcast (HTTP \(response.statusCode)).")
+        }
+    }
+
+    /// Sets the picture that people see before they play the video.
+    func setThumbnail(_ picture: URL, for video: Video, connection: PublishAccount<YouTubeLogin>) async throws {
+        var url = URLComponents(string: "https://www.googleapis.com/upload/youtube/v3/thumbnails/set")!
+        url.queryItems = [.init(name: "videoId", value: video.id), .init(name: "uploadType", value: "media")]
+        var request = URLRequest(url: url.url!)
+        request.httpMethod = "POST"
+        request.setValue("image/jpeg", forHTTPHeaderField: "Content-Type")
+        request.authorize(try await refresh(connection.credential).access_token)
+        let (_, response) = try await http.upload(request, file: picture) { _ in }
+        guard (200..<300).contains(response.statusCode) else {
+            throw PublishingError(response.statusCode == 403
+                ? "YouTube did not accept the thumbnail. Verify your phone number at youtube.com/verify to use your own thumbnails."
+                : "YouTube did not accept the thumbnail (HTTP \(response.statusCode)).")
+        }
     }
 
     private struct Channel: Decodable {
@@ -265,9 +370,7 @@ struct YouTubeAPI {
                 progress: @escaping @Sendable (Double) -> Void) async throws -> Video {
         if let issue = post.snippet.issue { throw PublishingError(issue) }
         let bytes = try PublishingHTTP.fileSize(file)
-        let token = try await token(client: connection.credential.client, form: [
-            "grant_type": "refresh_token", "refresh_token": connection.credential.refreshToken
-        ])
+        let token = try await refresh(connection.credential)
         let channel = try await account(token.access_token)
         guard channel.id == connection.id else {
             throw PublishingError("The authorized YouTube channel changed. Reconnect before uploading.")
@@ -297,141 +400,42 @@ struct YouTubeAPI {
     }
 }
 
-struct TikTokAPI {
-    private let http: PublishingHTTP
+/// Spotify has no upload service for other apps, so Cut prepares the episode and opens the upload page.
+enum SpotifyEpisode {
+    static let newEpisode = URL(string: "https://creators.spotify.com/pod/dashboard/episode/wizard")!
 
-    init(session: URLSession? = nil) {
-        http = PublishingHTTP(session: session ?? PublishingHTTP.session)
-    }
-
-    private struct Response<Value: Decodable>: Decodable {
-        struct ServiceError: Decodable { let code: String }
-        let data: Value?
-        let error: ServiceError?
-    }
-
-    private func call<Value: Decodable>(_ request: URLRequest) async throws -> Value {
-        let (data, httpResponse) = try await http.data(request)
-        let response = try? JSONDecoder().decode(Response<Value>.self, from: data)
-        guard httpResponse.statusCode == 200, response?.error?.code == "ok", let value = response?.data else {
-            let code = response?.error?.code
-            let detail = code.flatMap { $0.wholeMatch(of: /[a-z_0-9]{1,80}/) != nil ? $0 : nil }
-            let reason = detail ?? "HTTP \(httpResponse.statusCode)"
-            throw PublishingError("TikTok could not complete the request (\(reason)). Check your token and app permissions.")
+    /// Saves the sound of an exported video beside it. An existing file is never replaced.
+    static func saveSound(of video: URL) async throws -> URL {
+        let base = video.deletingPathExtension()
+        let folder = base.deletingLastPathComponent()
+        let asset = AVURLAsset(url: video)
+        guard try await !asset.loadTracks(withMediaType: .audio).isEmpty,
+              let export = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
+            throw PublishingError("This video has no sound to upload.")
         }
-        return value
-    }
-
-    func account(_ rawToken: String) async throws -> PublishAccount<String> {
-        let token = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !token.isEmpty, token.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil else {
-            throw PublishingError("Enter the user access token from your approved TikTok app.")
+        let staged = folder.appendingPathComponent(".cut-\(UUID().uuidString).m4a")
+        defer { try? FileManager.default.removeItem(at: staged) }
+        try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            try await export.export(to: staged, as: .m4a)
+        } onCancel: {
+            export.cancelExport()
         }
-        struct Account: Decodable {
-            struct User: Decodable {
-                let open_id: String
-                let display_name: String
-            }
-            let user: User
-        }
-        var request = URLRequest(url: URL(string: "https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name")!)
-        request.authorize(token)
-        let account: Account = try await call(request)
-        return PublishAccount(id: account.user.open_id, name: account.user.display_name, credential: token)
-    }
-
-    struct Chunks {
-        let bytes: Int
-        var chunkSize: Int { bytes <= 64_000_000 ? bytes : 8_000_000 }
-        var count: Int { bytes / chunkSize }
-
-        func range(at index: Int) -> Range<Int> {
-            let start = index * chunkSize
-            let end = index == count - 1 ? bytes : start + chunkSize
-            return start..<end
-        }
-    }
-
-    enum Receipt {
-        case inInbox
-        case processing(reference: String)
-    }
-
-    func upload(file: URL, connection: PublishAccount<String>,
-                progress: @escaping @Sendable (Double) -> Void) async throws -> Receipt {
-        let bytes = try PublishingHTTP.fileSize(file)
-        let chunks = Chunks(bytes: bytes)
-        guard bytes <= 4 * 1024 * 1024 * 1024 else {
-            throw PublishingError("The video exceeds TikTok’s 4 GB upload limit.")
-        }
-        let active = try await account(connection.credential)
-        guard active.id == connection.id else {
-            throw PublishingError("The authorized TikTok account changed. Reconnect before uploading.")
-        }
-        struct Start: Encodable {
-            struct Source: Encodable {
-                let source = "FILE_UPLOAD"
-                let video_size: Int
-                let chunk_size: Int
-                let total_chunk_count: Int
-            }
-            let source_info: Source
-        }
-        struct Transfer: Decodable {
-            let publish_id: String
-            let upload_url: String
-        }
-        var start = URLRequest(url: URL(string: "https://open.tiktokapis.com/v2/post/publish/inbox/video/init/")!)
-        try start.setJSON(Start(source_info: .init(video_size: bytes, chunk_size: chunks.chunkSize, total_chunk_count: chunks.count)))
-        start.authorize(connection.credential)
-        let transfer: Transfer = try await call(start)
-        guard let location = PublishingHTTP.uploadURL(transfer.upload_url, hosts: ["open-upload.tiktokapis.com"]) else {
-            throw PublishingError("TikTok returned an invalid upload destination.")
-        }
-        let input = try FileHandle(forReadingFrom: file)
-        defer { try? input.close() }
-        for index in 0..<chunks.count {
-            let range = chunks.range(at: index)
-            var send = URLRequest(url: location)
-            send.httpMethod = "PUT"
-            send.setValue("video/mp4", forHTTPHeaderField: "Content-Type")
-            send.setValue("bytes \(range.lowerBound)-\(range.upperBound - 1)/\(bytes)", forHTTPHeaderField: "Content-Range")
-            send.setValue(String(range.count), forHTTPHeaderField: "Content-Length")
-            let response: HTTPURLResponse
-            if chunks.count == 1 {
-                (_, response) = try await http.upload(send, file: file, progress: progress)
-            } else {
-                guard let data = try input.read(upToCount: range.count), data.count == range.count else {
-                    throw PublishingError("The exported video changed during upload.")
-                }
-                response = try await http.upload(send, bytes: data) { fraction in
-                    progress((Double(range.lowerBound) + fraction * Double(range.count)) / Double(bytes))
+        var number = 1
+        while true {
+            try Task.checkCancellation()
+            let output = number == 1 ? base.appendingPathExtension("m4a")
+                : folder.appendingPathComponent("\(base.lastPathComponent) \(number).m4a")
+            let error = staged.withUnsafeFileSystemRepresentation { oldPath in
+                output.withUnsafeFileSystemRepresentation { newPath -> Int32 in
+                    guard let oldPath, let newPath else { return EINVAL }
+                    return Darwin.renamex_np(oldPath, newPath, UInt32(RENAME_EXCL)) == 0 ? 0 : errno
                 }
             }
-            let expected = index == chunks.count - 1 ? 201 : 206
-            guard response.statusCode == expected else {
-                throw PublishingError("TikTok did not confirm the video data (HTTP \(response.statusCode)). Check your Inbox before retrying.")
-            }
-            progress(Double(range.upperBound) / Double(bytes))
+            if error == 0 { return output }
+            guard error == EEXIST else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(error)) }
+            number += 1
         }
-        return try await waitForInbox(id: transfer.publish_id, token: connection.credential)
-    }
-
-    private func waitForInbox(id: String, token: String) async throws -> Receipt {
-        struct Status: Decodable { let status: String }
-        var request = URLRequest(url: URL(string: "https://open.tiktokapis.com/v2/post/publish/status/fetch/")!)
-        try request.setJSON(["publish_id": id])
-        request.authorize(token)
-        for attempt in 0..<4 {
-            if attempt > 0 { try await Task.sleep(for: .seconds(3)) }
-            guard let response: Status = try? await call(request) else { break }
-            switch response.status {
-            case "SEND_TO_USER_INBOX", "PUBLISH_COMPLETE": return .inInbox
-            case "FAILED": throw PublishingError("TikTok received the file but could not prepare the draft.")
-            default: continue
-            }
-        }
-        return .processing(reference: id)
     }
 }
 

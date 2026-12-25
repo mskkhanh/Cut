@@ -1,7 +1,13 @@
 import AppKit
 import AVFoundation
 import Combine
+import CoreImage
 import UniformTypeIdentifiers
+
+@MainActor
+final class PlaybackClock: ObservableObject {
+    @Published var time = 0.0
+}
 
 @MainActor
 final class EditorModel: ObservableObject {
@@ -15,8 +21,16 @@ final class EditorModel: ObservableObject {
     @Published private(set) var busy = false
     @Published private(set) var exportProgress: Double?
     @Published private(set) var exportedFiles: [URL] = []
+    /// The covers of the last exported podcast, in the Downloads folder.
+    @Published private(set) var exportedCovers: PodcastCovers?
+    /// The tests use another folder.
+    var coverFolder = URL.downloadsDirectory
     private(set) var lastExportFolder: URL?
-    @Published private(set) var currentTime: Double = 0
+    let playbackClock = PlaybackClock()
+    private(set) var currentTime: Double {
+        get { playbackClock.time }
+        set { if playbackClock.time != newValue { playbackClock.time = newValue } }
+    }
     @Published private(set) var captionSeek = 0
     @Published private(set) var isPlaying = false
     @Published private var previewedRecording: RecordedClip?
@@ -28,9 +42,19 @@ final class EditorModel: ObservableObject {
     @Published private(set) var timelineZoom = 1.0
     @Published var hoveringDrop = false
     @Published var error: String?
+    @Published private(set) var projectSaveFailed = false
     @Published var size: OutputSize = .fullHD { didSet { refreshProjectOptions() } }
     @Published var framing: Framing = .fill { didSet { refreshProjectOptions() } }
-    @Published var minimumPause = 0.65 { didSet { if !settingPresetOptions { scheduleProjectSave() } } }
+    @Published var minimumPause = 0.65 {
+        didSet {
+            guard !settingPresetOptions else { return }
+            scheduleProjectSave()
+            if minimumPause != oldValue, edits.pauseThreshold != nil || requestedPauseThreshold != nil {
+                requestedPauseThreshold = minimumPause
+                applyRequestedPauseCut()
+            }
+        }
+    }
     @Published private(set) var requestedPauseThreshold: Double?
     @Published private(set) var pauseCutError: String?
     @Published var captionStyle = SubtitleStyle.outline {
@@ -56,16 +80,18 @@ final class EditorModel: ObservableObject {
     private var transcribedRecordings: Set<UUID> = []
     private var captionJobID = UUID()
     private var detectedSpeech: [Span]?
+    private var waitingForSpeech: CheckedContinuation<Void, Error>?
     private var previewRefresh: Task<Void, Never>?
     private var pendingExportID: UUID?
+    private var exportTask: Task<Void, Never>?
     private var thumbnailTask: Task<Void, Never>?
+    private var projectThumbnailTask: Task<Void, Never>?
     private var recordingTasks: [UUID: Task<Void, Never>] = [:]
     private var musicPlayback: AVAudioMix?
     private var scrubbing = false
     private var resumeAfterScrub = false
     private var captionTimes: [UUID: Double] = [:]
     private var captionAnchor: UUID?
-    private var openedLandscapeRecording = false
     private var openedOriginalRecording = false
     @Published private var edits = EditState()
     @Published private(set) var podcast: PodcastScene?
@@ -76,18 +102,24 @@ final class EditorModel: ObservableObject {
     @Published private var soundtrackPreview: SoundtrackPreview?
     private var undoStack: [UndoEntry] = []
     private var redoStack: [UndoEntry] = []
+    private var continuousEdit: ContinuousEdit?
+    private var beforeContinuousEdit: EditState?
     private var settingPresetOptions = false
     private let projectStore: ProjectStore?
     private var managedProject: ManagedProject?
     private var projectMusic: [URL: ProjectMedia] = [:]
     private var projectSaveTask: Task<Void, Never>?
     private var projectDirty = false
+    private var duplicatingProject: UUID?
+    private var savedPodcastThumbnail: (layout: PodcastLayout, size: CGSize, picture: UUID?, primary: UUID)?
 
     private struct ManagedProject {
         let id: UUID
         let name: String
-        let primary: ProjectMedia
+        var primary: ProjectMedia
         let sourceDirectory: URL
+        var customName: String?
+        var exports: [ProjectExport]?
     }
 
     enum InspectorTab: CaseIterable, Hashable {
@@ -105,11 +137,11 @@ final class EditorModel: ObservableObject {
     }
 
     enum CaptionPreparation {
-        case idle, finding(String), ready, unavailable(String)
+        case idle, finding(String), ready, unavailable(String), failed(String)
 
         var message: String? {
             switch self {
-            case .finding(let message), .unavailable(let message): message
+            case .finding(let message), .unavailable(let message), .failed(let message): message
             case .idle, .ready: nil
             }
         }
@@ -119,6 +151,8 @@ final class EditorModel: ObservableObject {
             return false
         }
     }
+
+    enum ContinuousEdit { case musicVolume, podcastEpisode, podcastTitle }
 
     enum TimelineSelection: Equatable {
         case video(VideoSegment)
@@ -148,6 +182,7 @@ final class EditorModel: ObservableObject {
         var layout = PodcastLayout()
         var video = VideoEdits()
         var placements: [VideoPlacement] = []
+        var trackLayout: VideoTrackLayout?
         var recordings: [RecordedClip] = []
         var music: [MusicClip] = []
         var pauseThreshold: Double?
@@ -164,6 +199,7 @@ final class EditorModel: ObservableObject {
     private struct UndoEntry {
         let edits: EditState
         let settings: PresetSettings?
+        var presentationOnly = false
     }
 
     var projectID: UUID { captionJobID }
@@ -178,9 +214,7 @@ final class EditorModel: ObservableObject {
     var playbackEnd: Double { previewedRecording?.end ?? duration }
     var canPlay: Bool { !busy && (duration > 0 || !stagedRecordings.isEmpty) }
     var outputSizes: [OutputSize] {
-        let standard = OutputSize.allCases.filter {
-            $0 != .original && ($0 != .landscape || openedLandscapeRecording || podcast != nil || size == .landscape)
-        }
+        let standard = OutputSize.allCases.filter { $0 != .original }
         return openedOriginalRecording || size == .original ? [.original] + standard : standard
     }
     var outputDimensions: CGSize { size.dimensions(for: source?.originalOutputDimensions) }
@@ -195,9 +229,7 @@ final class EditorModel: ObservableObject {
         if requestedPauseThreshold != nil { return "Finding pauses…" }
         if let pauseCutError { return pauseCutError }
         guard edits.pauseThreshold != nil, let automaticTimeline else { return nil }
-        let seconds = automaticTimeline.shortenedBy.formatted(.number.precision(.fractionLength(2))
-            .locale(Locale(identifier: "en_US")))
-        return "Removed \(seconds) s of pauses from the original."
+        return removedPausesMessage(automaticTimeline.shortenedBy)
     }
     var canDeleteTranscript: Bool { !busy && inspectorTab == .captions && !selectedCaptionIDs.isEmpty }
     var canApplyCaptions: Bool { !busy && !captionsApplied && !visibleCaptions.isEmpty }
@@ -206,12 +238,15 @@ final class EditorModel: ObservableObject {
     var captionMessage: String? {
         if recordingCaptionPreparation.isFinding { return recordingCaptionPreparation.message }
         if captionPreparation.isFinding { return captionPreparation.message }
+        if case .failed(let message) = captionPreparation { return message }
         if canGenerateCaptions { return nil }
         return recordingCaptionPreparation.message ?? captionPreparation.message
     }
     private var canAnalyzePrimary: Bool {
-        guard case .idle = captionPreparation else { return false }
-        return source?.audio != nil
+        switch captionPreparation {
+        case .idle, .failed: return source?.audio != nil
+        default: return false
+        }
     }
     private var recordingsNeedingCaptions: [RecordedClip] {
         let insertedIDs = Set(timeline?.clips.compactMap(\.recordingID) ?? [])
@@ -221,16 +256,67 @@ final class EditorModel: ObservableObject {
     }
     var podcastPicture: PodcastPicture? { edits.picture }
     var podcastLayout: PodcastLayout { edits.layout }
+    var podcastSentenceLayout: SentenceLayout? {
+        captionsApplied && captionStyle == .sentence ? SentenceLayout(size: outputDimensions) : nil
+    }
+
+    private static let podcastDragContext = CIContext(options: [.cacheIntermediates: false])
+
+    func podcastDragImage(width: CGFloat) -> CGImage? {
+        guard let layout = movingLayout, let podcast, podcastSentenceLayout != nil,
+              let clip = timeline?.clip(at: currentTime), clip.recordingID == nil, width >= 2 else { return nil }
+        let full = outputDimensions
+        let width = min(640, width.rounded()), height = (width * full.height / full.width).rounded()
+        let size = CGSize(width: width, height: height), sentence = SentenceLayout(size: size)
+        let art = try? PodcastArt(size: size, avatar: podcast.avatar, background: edits.picture?.image, layout: layout, sentence: sentence)
+        let bars = podcast.wave.bars(at: PodcastWave.frame(at: clip.source.start + currentTime - clip.start))
+        guard let image = art?.image(bars: bars) else { return nil }
+        if edits.filter == .original { return image }
+        return Self.podcastDragContext.createCGImage(edits.filter.apply(to: CIImage(cgImage: image)), from: CGRect(origin: .zero, size: size))
+    }
+
+    var windowTitle: String {
+        if showsProjects { return "Cut" }
+        if let name = managedProject?.customName { return name }
+        if let podcast { return edits.layout.projectTitle ?? podcast.voice }
+        return source?.url.lastPathComponent ?? "Cut"
+    }
+    var defaultExportName: String {
+        let automatic = podcastTitle ?? podcast?.voice ?? source?.url.deletingPathExtension().lastPathComponent
+        let name = Self.fileName(managedProject?.customName) ?? Self.fileName(automatic) ?? "Video"
+        return name + "-Cut"
+    }
+    /// "Episode 1: Title", for publishing.
+    var podcastTitle: String? {
+        let parts = [edits.layout.episode, edits.layout.title]
+            .map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ") }.filter { !$0.isEmpty }
+        return podcast == nil || parts.isEmpty ? nil : parts.joined(separator: ": ")
+    }
     var musicClips: [MusicClip] { edits.music.filter { $0.visible(in: duration) != nil } }
     var selectedMusicClip: MusicClip? {
         guard case .music(let id) = selection else { return nil }
         return musicClips.first { $0.id == id }
     }
     var canExport: Bool { !busy && duration > 0 && requestedPauseThreshold == nil }
-    var canSplit: Bool { !busy && !isPreviewingRecording && timeline?.splitPoint(at: currentTime) != nil }
+    var canSplit: Bool {
+        guard !busy, !isPreviewingRecording, let timeline else { return false }
+        return edits.trackLayout == nil ? timeline.splitPoint(at: currentTime) != nil
+            : timeline.blockSplitTime(at: currentTime) != nil
+    }
+    var canCombineClips: Bool { !busy && (timeline?.blocks.count ?? 0) > 1 }
+    var prefersSeparateClips: Bool {
+        guard let blocks = timeline?.blocks else { return false }
+        if blocks.count == 1 { return blocks[0].isCombined }
+        guard case .video(let segment) = selection else { return false }
+        return blocks.contains { $0.segment == segment && $0.isCombined }
+    }
+    var canSeparateClips: Bool {
+        !busy && (prefersSeparateClips || (selection == nil && timeline?.blocks.contains(where: \.isCombined) == true))
+    }
+    var canTrimPauses: Bool { !busy && duration > 0 && requestedPauseThreshold == nil }
     var canDelete: Bool { !busy && selection != nil }
-    var canUndo: Bool { !busy && !undoStack.isEmpty }
-    var canRedo: Bool { !busy && !redoStack.isEmpty }
+    var canUndo: Bool { !busy && (hasContinuousChange || !undoStack.isEmpty) }
+    var canRedo: Bool { !busy && !hasContinuousChange && !redoStack.isEmpty }
 
     init(projectStore: ProjectStore? = nil) {
         self.projectStore = projectStore
@@ -260,6 +346,7 @@ final class EditorModel: ObservableObject {
 
     deinit {
         projectSaveTask?.cancel()
+        projectThumbnailTask?.cancel()
         captionTask?.cancel()
         recordingCaptionTask?.cancel()
         recordingTasks.values.forEach { $0.cancel() }
@@ -277,9 +364,10 @@ final class EditorModel: ObservableObject {
         open(url)
     }
 
+    @discardableResult
     func open(_ url: URL, size: OutputSize? = nil, framing: Framing? = nil, autoCaptions: Bool = true,
-              podcast draft: PodcastDraft? = nil) {
-        guard !busy, flushProject(force: !showsProjects), let resources = Bundle.main.resourceURL else { return }
+              podcast draft: PodcastDraft? = nil) -> Bool {
+        guard !busy, flushProject(force: !showsProjects), let resources = Bundle.main.resourceURL else { return false }
         busy = true
         error = nil
         status = "Opening video…"
@@ -299,8 +387,8 @@ final class EditorModel: ObservableObject {
                 edits.picture = scene?.1
                 if scene != nil { edits.layout = .last }
                 settingPresetOptions = true
+                captionStyle = scene == nil ? .outline : .sentence
                 let requestedSize = size ?? (RecordingFiles.isScreenRecording(url) ? .original : nil)
-                openedLandscapeRecording = requestedSize == .landscape
                 openedOriginalRecording = requestedSize == .original
                 if let requestedSize {
                     self.size = requestedSize
@@ -326,6 +414,7 @@ final class EditorModel: ObservableObject {
                 applyRequestedPauseCut()
             }
         }
+        return true
     }
 
     func recordingPlacement() -> RecordingPlacement {
@@ -335,12 +424,17 @@ final class EditorModel: ObservableObject {
 
     func importRecording(_ recording: RecordingResult, at placement: RecordingPlacement?) {
         guard !busy else { return }
+        if let placement, placement.project != projectID {
+            error = "The recording belongs to another project. It was saved as \(recording.url.lastPathComponent)."
+            NSWorkspace.shared.activateFileViewerSelecting([recording.url])
+            return
+        }
         guard source != nil else {
             open(recording.url, size: recording.size ?? .original, framing: recording.size == nil ? .fit : .fill,
                  autoCaptions: false)
             return
         }
-        let position = placement?.project == projectID ? placement?.time ?? currentTime : currentTime
+        let position = placement?.time ?? currentTime
         let job = projectID
         busy = true
         status = "Adding recording…"
@@ -354,7 +448,7 @@ final class EditorModel: ObservableObject {
                 var video = input
                 var media: ProjectMedia?
                 if let projectStore, let managedProject {
-                    let imported = try await projectStore.importMedia(recording.url, into: managedProject.id)
+                    let imported = try await projectStore.importVideo(recording.url, into: managedProject.id)
                     video = try await SourceVideo(url: projectStore.mediaURL(imported, in: managedProject.id))
                     media = imported
                 }
@@ -380,16 +474,27 @@ final class EditorModel: ObservableObject {
         }
     }
 
-    func recordedClip(_ id: UUID) -> RecordedClip? {
-        edits.recordings.first { $0.id == id }
+    var recordingTitles: [UUID: String] {
+        Dictionary(uniqueKeysWithValues: edits.recordings.map { ($0.id, $0.title) })
     }
 
     func insertRecording(_ id: UUID, at position: Double) {
         guard !busy, position.isFinite, let timeline,
-              stagedRecordings.contains(where: { $0.id == id }) else { return }
+              let recording = stagedRecordings.first(where: { $0.id == id }) else { return }
         var next = edits
         next.placements.append(.insert(id, at: timeline.insertionPoint(at: position)))
-        guard commit(next), let inserted = self.timeline?.clips.first(where: { $0.recordingID == id }) else { return }
+        if let (material, track) = editableTrack() {
+            var groups = material
+            let time = track.insertionPosition(near: position)
+            let group = VideoTrackLayout.Group(parts: [VideoSegment(source: recording.source.bounds, recordingID: id)], joined: false)
+            if let (index, point) = track.materialPosition(at: time, in: groups) {
+                VideoTrackLayout.Group.placing(group, in: &groups, at: index, point: point)
+            } else {
+                groups.append(group)
+            }
+            next.trackLayout = .arranged(groups)
+        }
+        guard commit(next), let inserted = self.timeline?.blocks.first(where: { $0.recordingID == id }) else { return }
         select(.video(inserted.segment))
         seek(to: inserted.start)
         captionSeek &+= 1
@@ -398,11 +503,36 @@ final class EditorModel: ObservableObject {
     func moveVideo(_ segment: VideoSegment, near position: Double) {
         guard !busy, let timeline, let target = timeline.movePosition(for: segment, near: position) else { return }
         var next = edits
-        next.placements.append(.move(segment, to: timeline.insertionPoint(at: target)))
-        guard commit(next), let moved = self.timeline?.clips.first(where: { $0.segment == segment }) else { return }
+        if let (material, track) = editableTrack() {
+            var groups = material
+            guard let automaticTimeline, let range = track.blocks.first(where: { $0.segment == segment })?.material else { return }
+            let parts = groups[range.group].partition(range)
+            groups.replaceSubrange(range.group...range.group, with: [parts.before, parts.after].filter { !$0.parts.isEmpty })
+            if let destination = timeline.block(at: target) {
+                guard let point = automaticTimeline.projecting(groups).blocks.first(where: {
+                    $0.segment == destination.segment
+                })?.material else { return }
+                VideoTrackLayout.Group.placing(parts.inside, in: &groups, at: point.group, point: point.start)
+            } else {
+                groups.append(parts.inside)
+            }
+            next.trackLayout = .arranged(groups)
+        } else {
+            next.placements.append(.move(segment, to: timeline.insertionPoint(at: target)))
+        }
+        guard commit(next), let moved = self.timeline?.blocks.first(where: { $0.segment == segment }) else { return }
         select(.video(moved.segment))
         seek(to: moved.start)
         captionSeek &+= 1
+    }
+
+    private func editableTrack() -> (groups: [VideoTrackLayout.Group], timeline: CutTimeline)? {
+        guard let timeline, let automaticTimeline, let layout = edits.trackLayout else { return nil }
+        if case .arranged(let groups) = layout { return (groups, timeline) }
+        let original = CutTimeline(source: timeline.source, speech: [], minimumPause: nil)
+        let parts = replayLegacyTrack(original, state: edits).clips.map(\.segment)
+        let groups = [VideoTrackLayout.Group(parts: parts, joined: true)]
+        return (groups, automaticTimeline.projecting(groups))
     }
 
     func generateCaptions() {
@@ -476,7 +606,9 @@ final class EditorModel: ObservableObject {
             } catch {
                 guard !Task.isCancelled, let self, captionJobID == job else { return }
                 captionTask = nil
-                captionPreparation = .unavailable("Could not generate captions. \(error.localizedDescription)")
+                captionPreparation = .failed("Could not generate captions. \(error.localizedDescription)")
+                waitingForSpeech?.resume(throwing: error)
+                waitingForSpeech = nil
                 if requestedPauseThreshold != nil {
                     requestedPauseThreshold = nil
                     pauseCutError = "Could not detect pauses."
@@ -513,14 +645,20 @@ final class EditorModel: ObservableObject {
     private func receiveSpeech(_ speech: [Span], job: UUID) {
         guard captionJobID == job else { return }
         detectedSpeech = speech
+        waitingForSpeech?.resume()
+        waitingForSpeech = nil
         applyRequestedPauseCut()
         scheduleProjectSave()
     }
 
     func cutPauses() {
-        guard !busy, duration > 0, requestedPauseThreshold == nil else { return }
+        cutPauses(resources: Bundle.main.resourceURL)
+    }
+
+    func cutPauses(resources: URL?) {
+        guard canTrimPauses else { return }
         pauseCutError = nil
-        if canAnalyzePrimary, !recordingCaptionPreparation.isFinding, let source, let resources = Bundle.main.resourceURL {
+        if detectedSpeech == nil, canAnalyzePrimary, !recordingCaptionPreparation.isFinding, let source, let resources {
             startPrimaryCaptions(for: source, resources: resources)
         }
         guard detectedSpeech != nil || captionPreparation.isFinding else {
@@ -534,16 +672,40 @@ final class EditorModel: ObservableObject {
     private func applyRequestedPauseCut() {
         guard detectedSpeech != nil, let threshold = requestedPauseThreshold, !busy, !scrubbing else { return }
         requestedPauseThreshold = nil
-        guard edits.pauseThreshold != threshold else { return }
         var next = edits
-        next.pauseThreshold = threshold
-        if !commit(next) { pauseCutError = "Could not trim pauses." }
+        applyPauseTrim(threshold, to: &next)
+        if case .arranged(let current) = edits.trackLayout, case .arranged(let trimmed) = next.trackLayout,
+           current == trimmed, edits.pauseThreshold == threshold { return }
+        pauseCutError = commit(next) ? nil : "Could not trim pauses."
+    }
+
+    private func applyPauseTrim(_ threshold: Double?, to state: inout EditState) {
+        state.pauseThreshold = threshold
+        guard threshold != nil, let source else { return }
+        let groups: [VideoTrackLayout.Group]
+        if case .arranged(let arranged) = state.trackLayout {
+            groups = arranged
+        } else {
+            let original = CutTimeline(source: source.bounds, speech: [], minimumPause: nil)
+            groups = replayLegacyTrack(original, state: state).clips.map { .init(parts: [$0.segment], joined: false) }
+        }
+        state.trackLayout = .arranged(groups.flatMap { group in
+            group.parts.map { .init(parts: [$0], joined: $0.recordingID == nil) }
+        })
     }
 
     func applyCaptions() {
         guard canApplyCaptions else { return }
         captionsApplied = true
         if !refresh() { captionsApplied = false }
+        scheduleProjectSave()
+    }
+
+    /// Takes the captions off the video. The words stay in the list, ready to be applied again.
+    func removeCaptions() {
+        guard !busy, captionsApplied else { return }
+        captionsApplied = false
+        if !refresh() { captionsApplied = true }
         scheduleProjectSave()
     }
 
@@ -579,7 +741,7 @@ final class EditorModel: ObservableObject {
         }
     }
 
-    func applyPreset(_ preset: CutPreset) {
+    func applyPreset(_ preset: CutPreset, resources: URL? = Bundle.main.resourceURL) {
         guard !busy, !scrubbing, duration > 0, let source else { return }
         stopMusicPreview()
         pause()
@@ -593,8 +755,13 @@ final class EditorModel: ObservableObject {
             }
             do {
                 let settings = preset.settings
+                if settings.pauseThreshold != nil, detectedSpeech == nil, source.audio != nil {
+                    if canAnalyzePrimary, let resources { startPrimaryCaptions(for: source, resources: resources) }
+                    guard captionPreparation.isFinding else { throw CutError.message("Could not detect pauses.") }
+                    try await withCheckedThrowingContinuation { waitingForSpeech = $0 }
+                }
                 var next = edits
-                next.pauseThreshold = detectedSpeech == nil ? nil : settings.pauseThreshold
+                applyPauseTrim(detectedSpeech == nil ? nil : settings.pauseThreshold, to: &next)
                 let target = editedTimeline(CutTimeline(source: source.bounds, speech: detectedSpeech ?? [],
                                                        minimumPause: next.pauseThreshold), state: next)
                 let music = try await preset.music.loadClips(duration: target.duration)
@@ -603,8 +770,7 @@ final class EditorModel: ObservableObject {
                 next.filter = settings.filter
                 setPresetOptions(settings)
                 if commit(next, previousSettings: previous) {
-                    requestedPauseThreshold = detectedSpeech == nil && captionPreparation.isFinding
-                        ? settings.pauseThreshold : nil
+                    requestedPauseThreshold = nil
                     pauseCutError = nil
                 } else {
                     setPresetOptions(previous)
@@ -647,7 +813,7 @@ final class EditorModel: ObservableObject {
             automaticTimeline = automatic
             timeline = updated
             updateTranscription()
-            if case .video(let segment) = selection, !updated.clips.contains(where: { $0.segment == segment }) { selection = nil }
+            if case .video(let segment) = selection, !updated.blocks.contains(where: { $0.segment == segment }) { selection = nil }
             if case .recording(let id) = selection, !stagedRecordings.contains(where: { $0.id == id }) { selection = nil }
             if case .music(let id) = selection, !musicClips.contains(where: { $0.id == id }) { selection = nil }
             if selection == .picture, edits.picture == nil { selection = nil }
@@ -672,16 +838,30 @@ final class EditorModel: ObservableObject {
     }
 
     private func editedTimeline(_ automatic: CutTimeline, state: EditState) -> CutTimeline {
+        switch state.trackLayout {
+        case .none: replayLegacyTrack(automatic, state: state)
+        case .combined: replayLegacyTrack(automatic, state: state).combined()
+        case .arranged(let groups): automatic.projecting(groups)
+        }
+    }
+
+    private func replayLegacyTrack(_ automatic: CutTimeline, state: EditState) -> CutTimeline {
+        guard !state.placements.isEmpty else { return automatic.applying(state.video) }
         let recordings = Dictionary(uniqueKeysWithValues: state.recordings.map { ($0.id, $0) })
-        return state.placements.reduce(automatic.applying(state.video)) { timeline, placement in
+        // Keep deleted segments available as anchors while replaying placements.
+        let placed = state.placements.reduce(automatic.applying(VideoEdits(splits: state.video.splits))) { timeline, placement in
             switch placement {
             case .insert(let id, let point):
                 guard let clip = recordings[id] else { return timeline }
-                let recording = CutTimeline(source: clip.source.bounds, speech: [], minimumPause: nil).applying(clip.edits)
+                let recording = CutTimeline(source: clip.source.bounds, speech: [], minimumPause: nil)
+                    .applying(VideoEdits(splits: clip.edits.splits))
                 return timeline.inserting(recording, id: id, at: point)
             case .move(let segment, let point):
                 return timeline.moving(segment, to: point)
             }
+        }
+        return state.recordings.reduce(placed.deleting(state.video.deletions)) { timeline, clip in
+            timeline.deleting(clip.edits.deletions, recordingID: clip.id)
         }
     }
 
@@ -695,14 +875,17 @@ final class EditorModel: ObservableObject {
         let music = audition.map { MusicClip.fill($0, duration: timeline.duration) } ?? state.music
         return try VideoEdit(source: source, timeline: timeline, captions: captionsApplied ? captions : [],
                              size: size, framing: framing, music: music,
-                             captionStyle: captionStyle, filter: state.filter, recordings: recordingSources(state),
+                             captionStyle: captionStyle, captionsApplied: captionsApplied, filter: state.filter, recordings: recordingSources(state),
                              podcast: podcast, picture: state.picture, layout: state.layout)
     }
 
     func setSelectedMusicVolume(_ volume: Double) {
         guard !busy, let selectedMusicClip, volume.isFinite,
               let index = edits.music.firstIndex(where: { $0.id == selectedMusicClip.id }) else { return }
-        edits.music[index].volume = min(1, max(0, volume))
+        let volume = min(1, max(0, volume))
+        guard edits.music[index].volume != volume else { return }
+        recordChange(.musicVolume)
+        edits.music[index].volume = volume
         exportedFiles = []
         scheduleProjectSave()
         guard soundtrackPreview?.audition == nil,
@@ -824,10 +1007,16 @@ final class EditorModel: ObservableObject {
         let ranges = timeline.deletionSpans(for: identifiers, in: captions)
         var next = edits
         next.video.deletions.append(contentsOf: ranges)
+        if case .arranged(let groups) = next.trackLayout, !ranges.isEmpty {
+            next.trackLayout = .arranged(groups.map { $0.deleting(ranges, recordingID: nil) }.filter { !$0.parts.isEmpty })
+        }
         for index in next.recordings.indices where affected.contains(next.recordings[index].id) {
             let id = next.recordings[index].id
-            next.recordings[index].edits.deletions.append(contentsOf:
-                timeline.deletionSpans(for: identifiers, in: captions, recordingID: id))
+            let ranges = timeline.deletionSpans(for: identifiers, in: captions, recordingID: id)
+            next.recordings[index].edits.deletions.append(contentsOf: ranges)
+            if case .arranged(let groups) = next.trackLayout, !ranges.isEmpty {
+                next.trackLayout = .arranged(groups.map { $0.deleting(ranges, recordingID: id) }.filter { !$0.parts.isEmpty })
+            }
         }
         guard commit(next) else { return }
         if let nextCaption = rows.dropFirst(last + 1).first(where: { captionTimes[$0.id] != nil }) {
@@ -858,6 +1047,10 @@ final class EditorModel: ObservableObject {
         if case .music = selection { inspectorTab = .audio }
     }
 
+    func deselectVideo() {
+        if case .video = selection { selection = nil }
+    }
+
     private func leaveCaptionField() {
         if let window = NSApp?.keyWindow, window.firstResponder is NSTextView {
             window.makeFirstResponder(nil)
@@ -865,7 +1058,23 @@ final class EditorModel: ObservableObject {
     }
 
     func split() {
-        guard !busy, !isPreviewingRecording, let target = timeline?.splitTarget(at: currentTime) else { return }
+        guard canSplit else { return }
+        if let (material, track) = editableTrack() {
+            var groups = material
+            guard let time = track.blockSplitTime(at: currentTime),
+                  let (index, point) = track.materialPosition(at: time, in: groups) else { return }
+            let group = groups[index]
+            groups.replaceSubrange(index...index, with: [group.slice(from: .init(part: 0), to: point),
+                group.slice(from: point, to: .init(part: group.parts.count))])
+            var next = edits
+            next.trackLayout = .arranged(groups)
+            if commit(next), let right = timeline?.block(at: time + 0.000001) {
+                selection = .video(right.segment)
+                seek(to: right.start)
+            }
+            return
+        }
+        guard let target = timeline?.splitTarget(at: currentTime) else { return }
         var next = edits
         if let id = target.clip.recordingID {
             guard let index = next.recordings.firstIndex(where: { $0.id == id }) else { return }
@@ -882,12 +1091,74 @@ final class EditorModel: ObservableObject {
         }
     }
 
+    func combineClips() {
+        guard canCombineClips else { return }
+        var next = edits
+        if case .arranged(let groups) = edits.trackLayout {
+            next.trackLayout = .arranged([.init(parts: groups.flatMap(\.parts), joined: true)])
+        } else {
+            next.trackLayout = .combined
+        }
+        if commitPresentation(next), let block = timeline?.blocks.first {
+            select(.video(block.segment))
+        }
+    }
+
+    func separateClips() {
+        guard canSeparateClips, let timeline else { return }
+        var next = edits
+        switch edits.trackLayout {
+        case .arranged(var groups):
+            let selected: VideoSegment?
+            if case .video(let segment) = selection, timeline.blocks.count > 1 { selected = segment }
+            else { selected = nil }
+            for block in timeline.blocks where block.isCombined && (selected == nil || selected == block.segment) {
+                if let group = block.material?.group { groups[group].joined = false }
+            }
+            next.trackLayout = .arranged(groups)
+        case .combined: next.trackLayout = nil
+        case .none: return
+        }
+        if commitPresentation(next), case .video = selection { selection = nil }
+    }
+
+    private func applyPresentation(_ state: EditState) -> Bool {
+        guard let timeline, let automaticTimeline else { return false }
+        let updated: CutTimeline
+        switch state.trackLayout {
+        case .none: updated = timeline.separated()
+        case .combined: updated = timeline.combined()
+        case .arranged(let groups): updated = automaticTimeline.projecting(groups)
+        }
+        edits = state
+        self.timeline = updated
+        return true
+    }
+
+    private func commitPresentation(_ next: EditState) -> Bool {
+        finishContinuousEdit()
+        let previous = edits
+        guard applyPresentation(next) else { return false }
+        undoStack.append(UndoEntry(edits: previous, settings: nil, presentationOnly: true))
+        redoStack.removeAll()
+        scheduleProjectSave()
+        return true
+    }
+
     func deleteSelection() {
         guard !busy, let selection else { return }
         var next = edits
         switch selection {
         case .video(let segment):
-            if let id = segment.recordingID {
+            if case .combined = edits.trackLayout {
+                next.trackLayout = .arranged([])
+            } else if let (material, track) = editableTrack() {
+                var groups = material
+                guard let range = track.blocks.first(where: { $0.segment == segment })?.material else { return }
+                let parts = groups[range.group].partition(range)
+                groups.replaceSubrange(range.group...range.group, with: [parts.before, parts.after].filter { !$0.parts.isEmpty })
+                next.trackLayout = .arranged(groups)
+            } else if let id = segment.recordingID {
                 guard let index = next.recordings.firstIndex(where: { $0.id == id }) else { return }
                 next.recordings[index].edits.deletions.append(segment.source)
             } else {
@@ -901,6 +1172,10 @@ final class EditorModel: ObservableObject {
         case .voice:
             guard let source else { return }
             next.video.deletions.append(source.bounds)
+            if case .arranged(let groups) = next.trackLayout {
+                next.trackLayout = .arranged(groups.map { $0.deleting([source.bounds], recordingID: nil) }
+                    .filter { !$0.parts.isEmpty })
+            }
         case .picture:
             next.picture = nil
         }
@@ -908,8 +1183,10 @@ final class EditorModel: ObservableObject {
     }
 
     func undo() {
+        finishContinuousEdit()
         guard canUndo, let previous = undoStack.last else { return }
-        let current = UndoEntry(edits: edits, settings: previous.settings == nil ? nil : presetSettings)
+        let current = UndoEntry(edits: edits, settings: previous.settings == nil ? nil : presetSettings,
+                                presentationOnly: previous.presentationOnly)
         guard restore(previous) else { return }
         undoStack.removeLast()
         redoStack.append(current)
@@ -918,8 +1195,10 @@ final class EditorModel: ObservableObject {
     }
 
     func redo() {
+        finishContinuousEdit()
         guard canRedo, let next = redoStack.last else { return }
-        let current = UndoEntry(edits: edits, settings: next.settings == nil ? nil : presetSettings)
+        let current = UndoEntry(edits: edits, settings: next.settings == nil ? nil : presetSettings,
+                                presentationOnly: next.presentationOnly)
         guard restore(next) else { return }
         redoStack.removeLast()
         undoStack.append(current)
@@ -928,7 +1207,17 @@ final class EditorModel: ObservableObject {
     }
 
     private func restore(_ entry: UndoEntry) -> Bool {
-        guard let settings = entry.settings else { return refresh(applying: entry.edits) }
+        if entry.presentationOnly { return applyPresentation(entry.edits) }
+        guard let settings = entry.settings else {
+            let thresholdChanged = edits.pauseThreshold != entry.edits.pauseThreshold
+            guard refresh(applying: entry.edits) else { return false }
+            if thresholdChanged, let threshold = entry.edits.pauseThreshold {
+                settingPresetOptions = true
+                minimumPause = threshold
+                settingPresetOptions = false
+            }
+            return true
+        }
         let previous = presetSettings
         var target = entry.edits
         target.pauseThreshold = detectedSpeech == nil ? nil : settings.pauseThreshold
@@ -949,9 +1238,10 @@ final class EditorModel: ObservableObject {
     func pauseForMusicAudition() { pause() }
 
     func addMusic(_ song: LibrarySong, to project: UUID) async throws {
-        guard !busy, projectID == project, duration > 0 else { return }
+        let unavailable = "The timeline changed. Try adding the track again."
+        guard !busy, projectID == project, duration > 0 else { throw CutError.message(unavailable) }
         let music = try await MusicSource(song: song, preserveForEditing: true)
-        guard !busy, projectID == project, duration > 0 else { return }
+        guard !busy, projectID == project, duration > 0 else { throw CutError.message(unavailable) }
         var next = edits
         next.music = MusicClip.fill(music, duration: duration)
         guard let first = next.music.first, commit(next) else {
@@ -1024,8 +1314,12 @@ final class EditorModel: ObservableObject {
 
     func setPodcastText(episode: String? = nil, title: String? = nil) {
         guard !busy, podcast != nil else { return }
-        if let episode { edits.layout.episode = episode }
-        if let title { edits.layout.title = title }
+        var layout = edits.layout
+        if let episode { layout.episode = episode }
+        if let title { layout.title = title }
+        guard layout != edits.layout else { return }
+        recordChange(title == nil ? .podcastEpisode : .podcastTitle)
+        edits.layout = layout
         PodcastLayout.last = edits.layout
         exportedFiles = []
         schedulePreview()
@@ -1044,6 +1338,7 @@ final class EditorModel: ObservableObject {
     /// Starts again with another recording. The avatar, picture, music and settings stay.
     func replaceVoice(with file: URL) {
         guard !busy, let old = podcast, let resources = Bundle.main.resourceURL else { return }
+        finishContinuousEdit()
         stopMusicPreview()
         pause()
         busy = true
@@ -1058,10 +1353,9 @@ final class EditorModel: ObservableObject {
                 let video: SourceVideo
                 if let projectStore, let project = managedProject {
                     defer { try? FileManager.default.removeItem(at: recorded.deletingLastPathComponent()) }
-                    let media = try await projectStore.importMedia(recorded, into: project.id)
+                    let media = try await projectStore.importVideo(recorded, into: project.id)
                     video = try await SourceVideo(url: projectStore.mediaURL(media, in: project.id))
-                    managedProject = ManagedProject(id: project.id, name: project.name, primary: media,
-                                                    sourceDirectory: project.sourceDirectory)
+                    managedProject?.primary = media
                 } else {
                     video = try await SourceVideo(url: recorded)
                 }
@@ -1069,6 +1363,7 @@ final class EditorModel: ObservableObject {
                 captionTask?.cancel()
                 recordingCaptionTask?.cancel()
                 thumbnailTask?.cancel()
+                projectThumbnailTask?.cancel()
                 recordingCaptionPreparation = .idle
                 captionJobID = UUID()
                 podcast = PodcastScene(voice: file.deletingPathExtension().lastPathComponent, avatar: old.avatar,
@@ -1076,6 +1371,7 @@ final class EditorModel: ObservableObject {
                 source = video
                 edits.video = VideoEdits()
                 edits.placements = []
+                edits.trackLayout = nil
                 edits.pauseThreshold = nil
                 undoStack = []
                 redoStack = []
@@ -1125,6 +1421,7 @@ final class EditorModel: ObservableObject {
     }
 
     private func commit(_ next: EditState, pausingPlayback: Bool = true, previousSettings: PresetSettings? = nil) -> Bool {
+        finishContinuousEdit()
         if pausingPlayback { pause() }
         let previous = edits
         guard refresh(applying: next) else { return false }
@@ -1134,6 +1431,41 @@ final class EditorModel: ObservableObject {
         status = ""
         scheduleProjectSave()
         return true
+    }
+
+    func setContinuousEdit(_ field: ContinuousEdit, editing: Bool) {
+        if editing {
+            guard continuousEdit != field else { return }
+            finishContinuousEdit()
+            continuousEdit = field
+        } else if continuousEdit == field {
+            finishContinuousEdit()
+            continuousEdit = nil
+        }
+    }
+
+    private func recordChange(_ field: ContinuousEdit) {
+        if continuousEdit == field {
+            if beforeContinuousEdit == nil { beforeContinuousEdit = edits }
+        } else {
+            finishContinuousEdit()
+            undoStack.append(UndoEntry(edits: edits, settings: nil))
+            redoStack.removeAll()
+        }
+    }
+
+    private var hasContinuousChange: Bool {
+        guard let beforeContinuousEdit else { return false }
+        return beforeContinuousEdit.layout != edits.layout
+            || !beforeContinuousEdit.music.map(\.volume).elementsEqual(edits.music.map(\.volume))
+    }
+
+    private func finishContinuousEdit() {
+        if let beforeContinuousEdit, hasContinuousChange {
+            undoStack.append(UndoEntry(edits: beforeContinuousEdit, settings: nil))
+            redoStack.removeAll()
+        }
+        beforeContinuousEdit = nil
     }
 
     func listenToMusicInVideo(_ music: MusicSource) {
@@ -1214,7 +1546,11 @@ final class EditorModel: ObservableObject {
     func updateText(_ text: String, of id: UUID) {
         guard let index = captions.firstIndex(where: { $0.id == id }), let proofreader else { return }
         var caption = captions[index]
-        caption.text = text.precomposedStringWithCanonicalMapping
+        let normalized = text.precomposedStringWithCanonicalMapping
+        let trimmed = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
+        let punctuation = Caption.trailingMarks(in: trimmed)
+        caption.text = punctuation.isEmpty ? normalized : String(trimmed.dropLast(punctuation.count))
+        if !punctuation.isEmpty { caption.trailingPunctuation = punctuation }
         let checked = proofreader.review(caption, considerConfidence: false)
         let correction = checked.text != caption.text.trimmingCharacters(in: .whitespacesAndNewlines)
         caption.needsReview = checked.needsReview || correction
@@ -1251,25 +1587,29 @@ final class EditorModel: ObservableObject {
             return
         }
         let state = edits
-        let exportCaptions = captionsApplied ? captions : []
+        let exportHasCaptions = captionsApplied
+        let exportCaptions = exportHasCaptions ? captions : []
         let exportStyle = captionStyle
         let exportFraming = framing
         pause()
         busy = true
         exportProgress = 0
         exportedFiles = []
+        exportedCovers = nil
         let exportID = UUID()
         pendingExportID = exportID
-        Task { [self] in
+        let scene = podcast, folder = coverFolder, project = projectID
+        exportTask = Task { [self] in
             var completed: [URL] = []
             var failures: [String] = []
             var tagFailures: [String] = []
             for (index, job) in jobs.enumerated() {
+                guard !Task.isCancelled else { break }
                 status = jobs.count == 1 ? "Exporting video…" : "Exporting \(index + 1) of \(jobs.count)…"
                 do {
                     let edit = try VideoEdit(source: source, timeline: timeline, captions: exportCaptions,
                                              size: job.size, framing: exportFraming, music: state.music,
-                                             captionStyle: exportStyle, filter: state.filter, recordings: recordingSources(state),
+                                             captionStyle: exportStyle, captionsApplied: exportHasCaptions, filter: state.filter, recordings: recordingSources(state),
                                              podcast: podcast, picture: state.picture, layout: state.layout)
                     try await edit.export(to: job.url, replaceExisting: false) { [weak self] fraction in
                         let progress = (Double(index) + fraction) / Double(jobs.count)
@@ -1278,37 +1618,80 @@ final class EditorModel: ObservableObject {
                     completed.append(job.url)
                     do { try job.saveFinderTags() }
                     catch { tagFailures.append(job.url.lastPathComponent) }
+                    if completed.count == 1 { lastExportFolder = job.url.deletingLastPathComponent() }
+                    recordProjectExports([job.url].compactMap(ProjectExport.init), for: project)
                 } catch {
+                    if Task.isCancelled { break }
                     failures.append("\(job.size.menuLabel(for: source.originalOutputDimensions)) — \(error.localizedDescription)")
                 }
                 reportExport(Double(index + 1) / Double(jobs.count), for: exportID)
             }
+            var coverFailure: String?
+            if !Task.isCancelled, let scene, let first = completed.first {
+                let name = Self.fileName(managedProject?.customName ?? podcastTitle) ?? first.deletingPathExtension().lastPathComponent
+                let (covers, exports) = await Task.detached {
+                    var exports: [ProjectExport] = []
+                    let covers = Result {
+                        try PodcastCovers.save(scene, picture: state.picture?.image, layout: state.layout, name: name, in: folder) {
+                            if let file = ProjectExport($0) { exports.append(file) }
+                        }
+                    }
+                    return (covers, exports)
+                }.value
+                recordProjectExports(exports, for: project)
+                switch covers {
+                case .success(let saved): exportedCovers = saved
+                case .failure(let error): coverFailure = "Could not save the podcast covers in Downloads. \(error.localizedDescription)"
+                }
+            }
+            exportTask = nil
             pendingExportID = nil
             exportProgress = nil
             busy = false
             applyRequestedPauseCut()
             exportedFiles = completed
-            if let first = completed.first {
-                lastExportFolder = first.deletingLastPathComponent()
-                scheduleProjectSave()
+            if Task.isCancelled {
+                status = "Export canceled."
+                return
             }
             status = completed.isEmpty ? "" : completed.count == 1 ? "Video exported." : "\(completed.count) videos exported."
+            if exportedCovers != nil { status += " Covers are in Downloads." }
             if !failures.isEmpty {
                 let message = jobs.count == 1 ? "Export failed." : "Could not export all sizes."
-                error = "\(message)\n\(failures.joined(separator: "\n"))"
+                let note = "\(message)\n\(failures.joined(separator: "\n"))"
+                error = error.map { $0 + "\n" + note } ?? note
             }
             if !tagFailures.isEmpty {
                 let note = "Could not save Finder tags for \(tagFailures.joined(separator: ", "))."
                 error = error.map { $0 + "\n" + note } ?? note
             }
+            if let coverFailure { error = error.map { $0 + "\n" + coverFailure } ?? coverFailure }
             if let onComplete { onComplete(completed) }
             else { revealExport() }
         }
     }
 
+    func cancelExport() { exportTask?.cancel() }
+
+    func recordProjectExports(_ exports: [ProjectExport], for project: UUID) {
+        guard projectID == project, let managedProject, !exports.isEmpty else { return }
+        let paths = Set(exports.map(\.url))
+        self.managedProject?.exports = (managedProject.exports ?? []).filter { !paths.contains($0.url) } + exports
+        projectDirty = true
+        flushProject()
+    }
+
     private func reportExport(_ fraction: Double, for id: UUID) {
         guard pendingExportID == id, fraction.isFinite else { return }
         exportProgress = max(exportProgress ?? 0, min(1, fraction))
+    }
+
+    /// A title without the characters that a file name cannot have.
+    private static func fileName(_ title: String?) -> String? {
+        let words = (title ?? "").components(separatedBy: CharacterSet(charactersIn: "/:\\").union(.controlCharacters))
+            .joined(separator: " ").split(separator: " ").joined(separator: " ")
+        let name = String(words.prefix(80)).trimmingCharacters(in: CharacterSet(charactersIn: " ."))
+        return name.isEmpty ? nil : name
     }
 
     func revealExport() {
@@ -1321,6 +1704,58 @@ extension EditorModel {
         guard let projectStore else { return }
         do { projects = try projectStore.list() }
         catch { self.error = "Could not load projects. \(error.localizedDescription)" }
+    }
+
+    func renameProject(_ id: UUID, to name: String) {
+        guard showsProjects, !busy, let projectStore else { return }
+        do {
+            let customName = try projectStore.rename(id, to: name)
+            if managedProject?.id == id { managedProject?.customName = customName }
+            reloadProjects()
+        } catch { self.error = "Could not rename the project. \(error.localizedDescription)" }
+    }
+
+    func duplicateProject(_ id: UUID) async -> UUID? {
+        guard showsProjects, !busy, let projectStore else { return nil }
+        busy = true
+        status = "Duplicating project…"
+        defer {
+            duplicatingProject = nil
+            busy = false
+            status = ""
+            applyRequestedPauseCut()
+            if projectDirty, !projectSaveFailed { scheduleProjectSave() }
+        }
+        if managedProject?.id == id {
+            await projectThumbnailTask?.value
+            guard flushProject() else { return nil }
+        }
+        duplicatingProject = id
+        do {
+            let copy = try await Task.detached(priority: .utility) { try projectStore.duplicate(id) }.value
+            reloadProjects()
+            return copy
+        } catch {
+            self.error = "Could not duplicate the project. \(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    func projectDeletion(_ id: UUID) -> ProjectDeletion? {
+        guard showsProjects, !busy, let projectStore else { return nil }
+        do { return try projectStore.deletion(for: id) }
+        catch {
+            self.error = "Could not prepare the project for Trash. \(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    func deleteProject(_ deletion: ProjectDeletion) {
+        guard showsProjects, !busy, let projectStore else { return }
+        if managedProject?.id == deletion.id { resetProjectEditor() }
+        do { try projectStore.delete(deletion) }
+        catch { self.error = "Could not move everything to the Trash.\n\(error.localizedDescription)" }
+        reloadProjects()
     }
 
     func showProjectBrowser() {
@@ -1396,12 +1831,12 @@ extension EditorModel {
                 resetProjectEditor()
                 podcast = scene
                 managedProject = ManagedProject(id: id, name: snapshot.name, primary: snapshot.primary,
-                                                sourceDirectory: snapshot.sourceDirectory)
+                                                sourceDirectory: snapshot.sourceDirectory, customName: snapshot.customName,
+                                                exports: snapshot.exports)
                 projectMusic = audioMedia
                 source = video
                 setPresetOptions(snapshot.settings)
                 openedOriginalRecording = snapshot.originalRecording
-                openedLandscapeRecording = snapshot.landscapeRecording
                 detectedSpeech = snapshot.speech
                 captions = snapshot.captions
                 captionsAligned = snapshot.captionsAligned ?? false
@@ -1416,7 +1851,8 @@ extension EditorModel {
                 timelineZoom = Self.limitedTimelineZoom(snapshot.timelineZoom)
                 lastExportFolder = snapshot.exportFolder
                 inspectorTab = .video
-                edits = EditState(picture: picture, layout: snapshot.podcast?.layout ?? PodcastLayout(), video: snapshot.video, placements: snapshot.placements, recordings: recordings,
+                edits = EditState(picture: picture, layout: snapshot.podcast?.layout ?? PodcastLayout(), video: snapshot.video,
+                                  placements: snapshot.placements, trackLayout: snapshot.trackLayout, recordings: recordings,
                                   music: music, pauseThreshold: snapshot.appliedPauseThreshold,
                                   filter: snapshot.settings.filter)
                 guard refresh(resetPosition: true) else { return }
@@ -1435,6 +1871,7 @@ extension EditorModel {
         pause()
         previewRefresh?.cancel()
         thumbnailTask?.cancel()
+        projectThumbnailTask?.cancel()
         recordingTasks.values.forEach { $0.cancel() }
         recordingTasks.removeAll()
         captionTask?.cancel()
@@ -1445,13 +1882,17 @@ extension EditorModel {
         projectSaveTask?.cancel()
         projectSaveTask = nil
         projectDirty = false
+        projectSaveFailed = false
         managedProject = nil
+        savedPodcastThumbnail = nil
         projectMusic.removeAll()
         player.replaceCurrentItem(with: nil)
         source = nil
         podcast = nil
         captionsAligned = false
         movingLayout = nil
+        continuousEdit = nil
+        beforeContinuousEdit = nil
         timelineItem = nil
         musicPlayback = nil
         previewedRecording = nil
@@ -1481,6 +1922,7 @@ extension EditorModel {
         currentTime = 0
         timelineZoom = 1
         exportedFiles.removeAll()
+        exportedCovers = nil
         lastExportFolder = nil
         status = ""
     }
@@ -1489,7 +1931,7 @@ extension EditorModel {
         let input = try await SourceVideo(url: url)
         guard let projectStore else { return (input, nil) }
         let id = UUID()
-        let primary = try await projectStore.importMedia(url, into: id)
+        let primary = try await projectStore.importVideo(url, into: id)
         let project = ManagedProject(id: id, name: url.deletingPathExtension().lastPathComponent, primary: primary,
                                      sourceDirectory: folder ?? url.deletingLastPathComponent())
         return (try await SourceVideo(url: projectStore.mediaURL(primary, in: id)), project)
@@ -1497,20 +1939,19 @@ extension EditorModel {
 
     private func preparePrimaryThumbnails(_ video: SourceVideo) {
         if let podcast {
+            updatePodcastThumbnail()
             thumbnailTask = Task(priority: .utility) { [weak self] in
                 let (images, templates) = await Task.detached { (podcast.thumbnails(), podcast.templatePictures()) }.value
                 guard !Task.isCancelled, let self else { return }
                 templatePictures = templates
                 thumbnails = images
-                if let project = managedProject?.id, let image = images.dropFirst(images.count / 2).first?.image {
-                    projectStore?.writeThumbnail(image, for: project, replacing: true)
-                }
             }
             return
         }
         if let project = managedProject?.id, let projectStore, !projectStore.hasThumbnail(for: project) {
-            Task(priority: .utility) { [weak self] in
-                guard let image = await video.makeProjectThumbnail() else { return }
+            projectThumbnailTask = Task(priority: .utility) { [weak self] in
+                guard let image = await video.makeProjectThumbnail(), !Task.isCancelled,
+                      self?.managedProject?.id == project else { return }
                 projectStore.writeThumbnail(image, for: project)
                 if self?.showsProjects == true { self?.reloadProjects() }
             }
@@ -1522,6 +1963,19 @@ extension EditorModel {
         }
     }
 
+    private func updatePodcastThumbnail() {
+        guard let podcast, let projectStore, let project = managedProject else { return }
+        let shape = outputDimensions
+        let size = CGSize(width: 480, height: (480 * shape.height / shape.width).rounded())
+        let key = (edits.layout, size, edits.picture?.media?.id, project.primary.id)
+        if let savedPodcastThumbnail, savedPodcastThumbnail == key { return }
+        let art = try? PodcastArt(size: size, avatar: podcast.avatar, background: edits.picture?.image, layout: edits.layout)
+        let bars = podcast.wave.bars(at: PodcastWave.frame(at: min(5, podcast.wave.duration / 2)))
+        if let image = art?.image(bars: bars), projectStore.writeThumbnail(image, for: project.id, replacing: true) {
+            savedPodcastThumbnail = key
+        }
+    }
+
     private func refreshProjectOptions() {
         guard !settingPresetOptions else { return }
         refresh()
@@ -1529,8 +1983,10 @@ extension EditorModel {
     }
 
     private func scheduleProjectSave() {
-        guard managedProject != nil else { return }
+        guard let project = managedProject else { return }
         projectDirty = true
+        // A recursive clone must see a stable directory until the new project is published.
+        guard project.id != duplicatingProject else { return }
         projectSaveTask?.cancel()
         projectSaveTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(220))
@@ -1560,22 +2016,26 @@ extension EditorModel {
             switch captionPreparation {
             case .ready: primaryReady = true
             case .unavailable: primaryReady = detectedSpeech?.isEmpty == true
-            case .idle, .finding: primaryReady = false
+            case .idle, .finding, .failed: primaryReady = false
             }
             try projectStore.save(ProjectSnapshot(
                 id: project.id, name: project.name, primary: project.primary, sourceDirectory: project.sourceDirectory,
                 video: edits.video, placements: edits.placements, recordings: recordings, music: music,
                 settings: presetSettings, appliedPauseThreshold: edits.pauseThreshold, speech: detectedSpeech,
                 captions: captions, primaryCaptionReady: primaryReady, transcribedRecordings: transcribedRecordings,
-                originalRecording: openedOriginalRecording, landscapeRecording: openedLandscapeRecording,
+                originalRecording: openedOriginalRecording,
                 timelineZoom: timelineZoom, playhead: currentTime, exportFolder: lastExportFolder,
                 podcast: podcast.map { .init(voice: $0.voice, avatar: $0.avatarMedia, picture: edits.picture?.media,
                                              pictureTitle: edits.picture?.title, layout: edits.layout) },
-                captionsAligned: captionsAligned
+                captionsAligned: captionsAligned, customName: project.customName, exports: project.exports,
+                trackLayout: edits.trackLayout
             ))
             projectDirty = false
+            projectSaveFailed = false
+            if force { updatePodcastThumbnail() }
             return true
         } catch {
+            projectSaveFailed = true
             self.error = "Could not save the project. \(error.localizedDescription)"
             return false
         }

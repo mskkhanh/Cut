@@ -49,18 +49,22 @@ final class RecordingController: NSObject, ObservableObject {
     }
 
     @Published var mode = RecordingMode.screen {
-        // An app recording is meant for calls, so start with both sides of the sound.
         didSet {
             guard mode != oldValue else { return }
-            if mode == .app {
-                microphone = true
-                systemAudio = true
-            }
+            if mode == .app { microphone = true }
             showApp()
         }
     }
     @Published var microphone = true
-    @Published var systemAudio = false
+    @Published private var appSystemAudio = true
+    @Published private var otherSystemAudio = false
+    var systemAudio: Bool {
+        get { mode == .app ? appSystemAudio : otherSystemAudio }
+        set {
+            if mode == .app { appSystemAudio = newValue }
+            else { otherSystemAudio = newValue }
+        }
+    }
     @Published var webcamSize = OutputSize.landscape
     @Published var displayID = CGMainDisplayID()
     @Published private(set) var displays: [Display] = []
@@ -294,6 +298,11 @@ final class RecordingController: NSObject, ObservableObject {
                     camera = recorder
                     recorder.start(microphone: mic, url: url)
                 }
+            } catch CutError.recordingAreaUnavailable {
+                if phase == .starting {
+                    await fail(CutError.recordingAreaUnavailable.localizedDescription, recover: false)
+                    if let targetApp { pickArea(of: targetApp) }
+                }
             } catch {
                 if phase == .starting { await fail(error.localizedDescription, recover: false) }
             }
@@ -449,7 +458,7 @@ final class RecordingController: NSObject, ObservableObject {
                     restoreEditor()
                     completed?(result)
                 } catch {
-                    await recover(capture, message: error.localizedDescription)
+                    await recover(capture, completedParts: parts, message: error.localizedDescription)
                 }
             }
         case .failed(let message):
@@ -463,13 +472,14 @@ final class RecordingController: NSObject, ObservableObject {
         let previous = capture
         capture = nil
         if let screen { try? await screen.stop() }
+        let parts = screen?.completedFiles ?? []
         screen = nil
         if previous?.mode == .screenWithWebcam { camera?.stopPreview() }
         closeWebcamOverlay()
         camera = nil
         preview = nil
         if shouldRecover, let previous {
-            await recover(previous, message: message)
+            await recover(previous, completedParts: parts, message: message)
         } else {
             reset()
             panel?.orderFront(nil)
@@ -477,14 +487,21 @@ final class RecordingController: NSObject, ObservableObject {
         }
     }
 
-    private func recover(_ capture: Capture, message: String) async {
-        let readable = (try? await SourceVideo(url: capture.url)) != nil
+    private func recover(_ capture: Capture, completedParts: [URL], message: String) async {
+        var readable: [URL] = []
+        let candidates = completedParts.contains(capture.url) ? completedParts : [capture.url] + completedParts
+        for file in candidates {
+            if (try? await SourceVideo(url: file)) != nil { readable.append(file) }
+        }
         reset()
         panel?.orderFront(nil)
-        error = readable ? message + " Original saved as \(capture.url.lastPathComponent)." : message
-        if readable {
+        error = message
+        if let first = readable.first {
+            let names = readable.map(\.lastPathComponent).joined(separator: "\n")
+            error = readable.count == 1 ? message + " Original saved as \(names)." : message + "\nSaved recording parts\n" + names
             restoreEditor()
-            completed?(RecordingResult(url: capture.url, size: nil))
+            completed?(RecordingResult(url: first, size: nil))
+            if completedParts.count > 1 { NSWorkspace.shared.activateFileViewerSelecting(readable) }
         }
     }
 

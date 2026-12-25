@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 
 private final class PublishingMock: URLProtocol, @unchecked Sendable {
@@ -5,6 +6,9 @@ private final class PublishingMock: URLProtocol, @unchecked Sendable {
     static var requests: [URLRequest] = []
     static var invalidYouTubeLocation = false
     static var youtubeMetadata: Data?
+    static var playlistItem: Data?
+    static var scope: String?
+    static var refusesThumbnail = false
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -20,7 +24,8 @@ private final class PublishingMock: URLProtocol, @unchecked Sendable {
         let body: String
         switch (host, url.path, request.httpMethod) {
         case ("oauth2.googleapis.com", "/token", "POST"):
-            body = #"{"access_token":"test-google","refresh_token":"test-refresh"}"#
+            let scope = Self.lock.withLock { Self.scope }.map { #","scope":"\#($0)""# } ?? ""
+            body = #"{"access_token":"test-google","refresh_token":"test-refresh"\#(scope)}"#
         case ("www.googleapis.com", "/youtube/v3/channels", _):
             body = #"{"items":[{"id":"test-channel","snippet":{"title":"QA Channel"}}]}"#
         case ("www.googleapis.com", "/upload/youtube/v3/videos", "POST"):
@@ -33,15 +38,18 @@ private final class PublishingMock: URLProtocol, @unchecked Sendable {
         case ("www.googleapis.com", "/upload/video-session", "PUT"):
             status = 201
             body = #"{"id":"MOCKvideo12","status":{"privacyStatus":"private"}}"#
-        case ("open.tiktokapis.com", "/v2/user/info", _):
-            body = #"{"error":{"code":"ok"},"data":{"user":{"open_id":"test-profile","display_name":"QA TikTok"}}}"#
-        case ("open.tiktokapis.com", "/v2/post/publish/inbox/video/init", "POST"):
-            body = #"{"error":{"code":"ok"},"data":{"publish_id":"mock1","upload_url":"https://open-upload.tiktokapis.com/video/mock"}}"#
-        case ("open-upload.tiktokapis.com", "/video/mock", "PUT"):
-            status = 201
-            body = ""
-        case ("open.tiktokapis.com", "/v2/post/publish/status/fetch", "POST"):
-            body = #"{"error":{"code":"ok"},"data":{"status":"SEND_TO_USER_INBOX"}}"#
+        case ("www.googleapis.com", "/youtube/v3/playlists", _):
+            body = url.query?.contains("pageToken=two") == true
+                ? #"{"items":[{"id":"show","snippet":{"title":"Podcast của Khanh"},"status":{"podcastStatus":"enabled"}}]}"#
+                : #"{"nextPageToken":"two","items":[{"id":"list","snippet":{"title":"Playlist"},"status":{"podcastStatus":"disabled"}}]}"#
+        case ("www.googleapis.com", "/upload/youtube/v3/thumbnails/set", "POST"):
+            let good = url.query?.contains("videoId=MOCKvideo12") == true && request.value(forHTTPHeaderField: "Content-Type") == "image/jpeg"
+            status = !good ? 400 : Self.lock.withLock { Self.refusesThumbnail } ? 403 : 200
+            body = "{}"
+        case ("www.googleapis.com", "/youtube/v3/playlistItems", "POST"):
+            let item = requestBody()
+            Self.lock.withLock { Self.playlistItem = item }
+            body = "{}"
         default:
             status = 500
             body = ""
@@ -72,6 +80,7 @@ private final class PublishingMock: URLProtocol, @unchecked Sendable {
 
 enum PublishingTest {
     static func run(_ fixture: URL) async throws {
+        try checkPlan()
         let credentials = try YouTubeCredentials.importDesktopJSON(Data(
             #"{"installed":{"client_id":"test.apps.googleusercontent.com","client_secret":"test+secret&value"}}"#.utf8))
         let redirect = URL(string: "http://127.0.0.1:9329/oauth/callback")!
@@ -107,6 +116,27 @@ enum PublishingTest {
         try check(video.url?.absoluteString == "https://youtu.be/MOCKvideo12" && video.status?.privacyStatus == "private",
                   "YouTube upload receipt")
 
+        // A connection from before podcasts still uploads, but cannot add to a podcast.
+        PublishingMock.lock.withLock { PublishingMock.scope = YouTubeAPI.scopes.prefix(2).joined(separator: " ") }
+        let old = try await youtube.podcasts(connection: account)
+        try check(!old.canAdd && old.shows.map(\.title) == ["Podcast của Khanh"], "Only podcasts are listed, from every page.")
+        PublishingMock.lock.withLock { PublishingMock.scope = YouTubeAPI.scopes.joined(separator: " ") }
+        let current = try await youtube.podcasts(connection: account)
+        try check(current.canAdd, "A new connection may add to a podcast.")
+        try await youtube.add(video, to: current.shows[0], connection: account)
+        let item = try PublishingMock.lock.withLock { PublishingMock.playlistItem }
+            .flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: [String: Any]] }?["snippet"]
+        try check(item?["playlistId"] as? String == "show"
+                  && (item?["resourceId"] as? [String: String]) == ["kind": "youtube#video", "videoId": "MOCKvideo12"],
+                  "The uploaded video goes into the chosen podcast.")
+        try await youtube.setThumbnail(fixture, for: video, connection: account)
+        PublishingMock.lock.withLock { PublishingMock.refusesThumbnail = true }
+        do {
+            try await youtube.setThumbnail(fixture, for: video, connection: account)
+            throw PublishingError("A refused thumbnail must be reported.")
+        } catch let error as PublishingError { try check(error.message.contains("youtube.com/verify"), error.message) }
+        print("PASS  YouTube podcasts: list, permission check and adding an episode with mocked requests")
+
         PublishingMock.lock.withLock { PublishingMock.invalidYouTubeLocation = true }
         do {
             _ = try await youtube.upload(file: fixture, post: post, connection: account) { _ in }
@@ -114,15 +144,6 @@ enum PublishingTest {
         } catch let error as PublishingError {
             try check(error.message.contains("could not start"), error.message)
         }
-
-        let chunks = TikTokAPI.Chunks(bytes: 65_000_000)
-        try check(chunks.count == 8 && chunks.range(at: 0) == 0..<8_000_000
-                  && chunks.range(at: 7) == 56_000_000..<65_000_000, "TikTok media chunk boundaries")
-        let tiktok = TikTokAPI(session: session)
-        let profile = try await tiktok.account("test-tiktok")
-        try check(profile.name == "QA TikTok", "TikTok account name")
-        let draft = try await tiktok.upload(file: fixture, connection: profile) { _ in }
-        guard case .inInbox = draft else { throw PublishingError("TikTok Inbox confirmation did not arrive.") }
 
         let requests = PublishingMock.lock.withLock { PublishingMock.requests }
         guard let body = PublishingMock.lock.withLock({ PublishingMock.youtubeMetadata }),
@@ -137,13 +158,64 @@ enum PublishingTest {
                   && status?["privacyStatus"] as? String == "unlisted"
                   && status?["selfDeclaredMadeForKids"] as? Bool == false,
                   "Metadata must be sent to YouTube with the selected title, description, tags, visibility and audience.")
-        let tiktokUpload = requests.first { $0.url?.host == "open-upload.tiktokapis.com" }
-        let bytes = try FileManager.default.attributesOfItem(atPath: fixture.path)[.size] as! Int
-        try check(tiktokUpload?.value(forHTTPHeaderField: "Content-Range") == "bytes 0-\(bytes - 1)/\(bytes)"
-                  && tiktokUpload?.value(forHTTPHeaderField: "Authorization") == nil,
-                  "TikTok signed upload request and content range")
         try check(!requests.contains { $0.url?.host == "unknown.example" }, "The file must not go to an untrusted host.")
-        print("PASS  Google OAuth callback, YouTube upload metadata and TikTok Inbox with mocked requests")
+        print("PASS  Google OAuth callback, YouTube upload metadata with mocked requests")
+
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let episode = folder.appendingPathComponent("Tập 1.mp4")
+        try FileManager.default.copyItem(at: fixture, to: episode)
+        let first = try await SpotifyEpisode.saveSound(of: episode), second = try await SpotifyEpisode.saveSound(of: episode)
+        try check([first, second].map(\.lastPathComponent) == ["Tập 1.m4a", "Tập 1 2.m4a"], "An earlier sound file must stay.")
+        let sound = AVURLAsset(url: first), movie = AVURLAsset(url: episode)
+        let lengths = (try await sound.load(.duration).seconds, try await movie.load(.duration).seconds)
+        let pictures = try await sound.loadTracks(withMediaType: .video)
+        try check(pictures.isEmpty && abs(lengths.0 - lengths.1) < 0.2, "The Spotify file is the whole sound, without video.")
+        let occupied = folder.appendingPathComponent("Tập 1 3.m4a")
+        try FileManager.default.createSymbolicLink(atPath: occupied.path, withDestinationPath: "chưa-có.m4a")
+        let original = try Data(contentsOf: first)
+        async let left = SpotifyEpisode.saveSound(of: episode)
+        async let right = SpotifyEpisode.saveSound(of: episode)
+        let concurrent = try await [left, right]
+        let preserved = try Data(contentsOf: first) == original
+            && FileManager.default.destinationOfSymbolicLink(atPath: occupied.path) == "chưa-có.m4a"
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        try check(Set(concurrent.map(\.lastPathComponent)) == ["Tập 1 4.m4a", "Tập 1 5.m4a"] && preserved
+                  && !remaining.contains(where: { $0.hasPrefix(".cut-") }),
+                  "Hai lượt xuất đồng thời phải giữ tệp có sẵn, dùng tên riêng và dọn tệp tạm.")
+        print("PASS  Spotify episode sound from the exported video")
+    }
+
+    private static func checkPlan() throws {
+        var plan = PublishPlan(youtubeConnected: true)
+        try check(plan.current == .youtube && plan.hasNext, "With a connection, YouTube comes first.")
+        plan.advance()
+        try check(plan.current == .spotify && !plan.hasNext, "Skipping YouTube leaves Spotify as the last service.")
+        plan.advance()
+        plan.advance()
+        try check(plan.current == nil && !plan.hasNext, "The plan ends after the last service.")
+        let offline = PublishPlan(youtubeConnected: false)
+        try check(offline.current == .spotify && !offline.hasNext, "Without a connection, only Spotify is selected.")
+        let youtubeOnly = PublishPlan(youtubeConnected: true, spotify: false)
+        try check(youtubeOnly.current == .youtube && !youtubeOnly.hasNext, "Spotify can be turned off.")
+        let localOnly = PublishPlan(youtubeConnected: true, youtube: false, spotify: false)
+        try check(localOnly.current == nil, "Both services can be turned off for a local export.")
+
+        let tall = URL(fileURLWithPath: "/tall.mp4")
+        let wide = URL(fileURLWithPath: "/wide.mp4")
+        let original = URL(fileURLWithPath: "/original.mp4")
+        let jobs: [VideoExportJob] = [
+            .init(size: .fullHD, url: tall, tags: []),
+            .init(size: .landscape, url: wide, tags: []),
+            .init(size: .original, url: original, tags: []),
+        ]
+        try check(PublishPlan.youtubeFile(in: [tall, wide], jobs: jobs, sourceSize: nil) == wide,
+                  "YouTube starts with the 16:9 file.")
+        try check(PublishPlan.youtubeFile(in: [tall], jobs: jobs, sourceSize: nil) == tall,
+                  "If the 16:9 export failed, YouTube starts with an exported file.")
+        try check(PublishPlan.youtubeFile(in: [tall, original], jobs: jobs, sourceSize: CGSize(width: 1280, height: 720)) == original,
+                  "A 16:9 Original file also takes priority.")
     }
 
     @MainActor

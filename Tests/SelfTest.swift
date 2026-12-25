@@ -36,14 +36,18 @@ enum SelfTest {
         if part != "editing" {
             try await PublishingTest.run(inputs[1])
             try await RecordingTest.run(scratch: inputs[3])
-            try await PodcastTest.run(scratch: inputs[3])
+            try await PodcastTest.run(resources: inputs[0], scratch: inputs[3])
         }
         if part == "recording" { return }
         let resources = inputs[0]
         let proofreader = try VietnameseProofreader(dictionary: resources.appendingPathComponent("vi.dic"))
         try checkTimelineAndProofreading(proofreader)
+        try checkTimelineLookups()
+        try checkRemovedPausesMessage()
         print("PASS  Ngưỡng cắt, đệm lời thoại, đổi mốc phụ đề và rà dấu")
-        try await verifyEditingAndMusic(scratch: inputs[3], resources: resources)
+        try await verifyEditingAndMusic(scratch: inputs[3], fixture: inputs[1], resources: resources)
+        try await verifyCombinedClips(scratch: inputs[3])
+        try await checkShortcutsAndRecordingArea()
 
         let source = try await SourceVideo(url: inputs[1])
         let progress = SpeechProgress()
@@ -115,7 +119,7 @@ enum SelfTest {
         if inputs.count == 6 { try await verifySample(inputs[4], export: inputs[5], resources: resources) }
     }
 
-    private static func verifyEditingAndMusic(scratch: URL, resources: URL) async throws {
+    private static func verifyEditingAndMusic(scratch: URL, fixture: URL, resources: URL) async throws {
         let video = try await SourceVideo(url: scratch.appendingPathComponent("source-tone.mp4"))
         let initial = CutTimeline(source: video.bounds, speech: [], minimumPause: nil)
         try require(initial.splitPoint(at: 0) == nil && initial.splitPoint(at: 1) == 1,
@@ -204,6 +208,8 @@ enum SelfTest {
         try require(fixed.map(\.start) == [quiet.start, moved.start] && fixed.map(\.volume) == [quiet.volume, moved.volume],
                     "Presets should preserve custom music positions and volume.")
         print("PASS  Named presets restore settings, repeat music and preserve custom placements")
+        try await verifyEditorChanges(video: video.url, song: song, preset: preset, fixture: fixture, resources: resources)
+        try await verifyMusicLibrary(in: scratch, wave: wave)
         try FileManager.default.removeItem(at: wave)
         let edit = try VideoEdit(source: video, timeline: cut, captions: [after], size: .hd, framing: .fill,
                                  music: [moved, quiet])
@@ -223,16 +229,311 @@ enum SelfTest {
         print("PASS  Xóa dòng phụ đề cắt video đúng đoạn, di chuyển nhạc và chỉnh âm lượng riêng")
         print("PASS  Chia và xóa clip, đồng bộ phụ đề, nhạc vào đúng mốc và trộn cùng âm gốc")
         print("PASS  Xuất được nhạc đã chèn sau khi tệp thư viện bị xóa")
-        let archive = try MusicLibrary.archive(in: resources)
-        try require(archive.count == 42 && archive.allSatisfy {
-            $0.license == "CC0 1.0" && $0.download?.url.host == "archive.org" && $0.download!.bytes > 0
-        }, "Danh mục online phải có đủ tệp CC0 đã đối chiếu của Internet Archive.")
-        try require(Set(archive.map(\.style)).count > 4, "Danh mục cần chia theo chỉ mục.")
-        try require(SubtitleStyle.allCases.count == 5
+        try require(SubtitleStyle.allCases.count == 6 && SubtitleStyle.sentence.label == "Sentence"
                     && SubtitleStyle.pop.animation(elapsed: 0.05, duration: 0.5, width: 720).scale > 1
                     && SubtitleStyle.slide.animation(elapsed: 0, duration: 0.5, width: 720).y < 0,
-                    "Cần đủ năm kiểu phụ đề và hai hiệu ứng chuyển động.")
-        print("PASS  Danh mục Archive theo nhóm và năm kiểu phụ đề")
+                    "Cần đủ sáu kiểu phụ đề và hai hiệu ứng chuyển động theo từ.")
+        print("PASS  Sáu kiểu phụ đề và hai hiệu ứng chuyển động theo từ")
+    }
+
+    private static func verifyMusicLibrary(in scratch: URL, wave: URL) async throws {
+        let files = FileManager.default
+        let library = scratch.appendingPathComponent("Music", isDirectory: true)
+        let archive = library.appendingPathComponent("Archive", isDirectory: true)
+        let youtube = library.appendingPathComponent("YouTube", isDirectory: true)
+        try files.createDirectory(at: archive, withIntermediateDirectories: true)
+        try files.createDirectory(at: youtube, withIntermediateDirectories: true)
+        let archived = archive.appendingPathComponent("archived.wav")
+        let previousImport = youtube.appendingPathComponent("previous-import.wav")
+        try files.copyItem(at: wave, to: archived)
+        try files.copyItem(at: wave, to: previousImport)
+
+        let oldJSON = try JSONSerialization.data(withJSONObject: [
+            "title": "Bản lưu cũ", "artist": "", "style": "", "url": archived.absoluteString,
+            "source": "https://example.com/credits", "license": "CC0 1.0",
+            "download": ["url": "https://example.com/archived.wav", "bytes": 1]
+        ])
+        let oldSong = try JSONDecoder().decode(LibrarySong.self, from: oldJSON)
+        try require(oldSong.title == "Bản lưu cũ" && oldSong.url == archived && oldSong.license == "CC0 1.0",
+                    "Dữ liệu bài nhạc cũ có trường download phải đọc được và giữ đường dẫn trên máy.")
+        let clips = try await PresetMusic.loop(song: oldSong, volume: 0.2).loadClips(duration: 2)
+        try require(clips.count == 1 && clips.first?.length == 2,
+                    "Preset cũ phải dùng được bản nhạc còn trên đĩa.")
+
+        for name in ["first.wav", "second.wav", "third.wav"] {
+            let input = scratch.appendingPathComponent(name)
+            try files.copyItem(at: wave, to: input)
+            _ = try await MusicLibrary.importFile(input, into: library)
+        }
+        let songs = try MusicLibrary.imported(in: library)
+        try require(songs.map { $0.url.lastPathComponent } == ["first.wav", "previous-import.wav", "second.wav", "third.wav"]
+                    && files.fileExists(atPath: archived.path),
+                    "Thư viện chỉ hiện các tệp đã nhập, kể cả trong YouTube, và giữ nguyên tệp trong Archive.")
+        print("PASS  Đọc nhạc trong preset cũ, nhập nhiều tệp và giữ nguyên thư mục Archive")
+    }
+
+    @MainActor
+    private static func verifyEditorChanges(video: URL, song: LibrarySong, preset: CutPreset,
+                                            fixture: URL, resources: URL) async throws {
+        let editor = EditorModel()
+        func settle() async throws {
+            for _ in 0..<600 where editor.busy { try await Task.sleep(for: .milliseconds(50)) }
+            try require(!editor.busy && editor.error == nil, editor.error ?? "Cut bận quá lâu.")
+        }
+        editor.open(video, size: .hd, autoCaptions: false)
+        try await settle()
+        for point in [0.6, 1.2, 1.8] {
+            editor.seek(to: point)
+            editor.split()
+        }
+        guard let clips = editor.timeline?.clips, clips.count == 4 else { throw CutError.message("Cần bốn đoạn video.") }
+        editor.moveVideo(clips[3].segment, near: 0)
+        editor.moveVideo(clips[1].segment, near: 0)
+        editor.select(.video(clips[3].segment))
+        editor.deleteSelection()
+        try require(editor.timeline?.clips.map(\.segment) == [clips[1], clips[0], clips[2]].map(\.segment),
+                    "Xóa đoạn làm mốc phải giữ nguyên thứ tự các đoạn còn lại.")
+
+        try await editor.addMusic(song, to: editor.projectID)
+        editor.setVideoFilter(.sunset)
+        editor.setContinuousEdit(.musicVolume, editing: true)
+        editor.setSelectedMusicVolume(0.4)
+        editor.setSelectedMusicVolume(0.6)
+        editor.setContinuousEdit(.musicVolume, editing: false)
+        editor.undo()
+        try require(editor.musicClips.first?.volume == 0.2 && editor.videoFilter == .sunset,
+                    "Hoàn tác một lần kéo phải trả lại âm lượng ban đầu và giữ bộ lọc.")
+        editor.undo()
+        try require(editor.videoFilter == .original, "Lần hoàn tác tiếp theo phải bỏ bộ lọc.")
+        editor.redo()
+        editor.redo()
+        try require(editor.musicClips.first?.volume == 0.6, "Làm lại phải áp âm lượng cuối của lần kéo.")
+
+        editor.open(fixture, autoCaptions: false)
+        try await settle()
+        defer { _ = editor.newProject() }
+        let originalDuration = editor.duration
+        try require(editor.canGenerateCaptions, "Video mới cần bắt đầu khi chưa dò lời thoại.")
+        editor.applyPreset(preset, resources: resources)
+        try await settle()
+        try require(editor.duration < originalDuration - 1 && editor.timeline?.blocks.count == 1
+                    && editor.timeline?.blocks.first?.isCombined == true
+                    && abs((editor.musicClips.last?.end ?? 0) - editor.duration) < 0.001,
+                    "Preset phải tự dò lời thoại, cắt khoảng nghỉ và lặp nhạc vừa thời lượng đã cắt.")
+        editor.undo()
+        try require(abs(editor.duration - originalDuration) < 0.001 && editor.musicClips.isEmpty,
+                    "Một lần hoàn tác phải trả lại thời lượng và nhạc trước khi áp preset.")
+        editor.open(fixture, autoCaptions: false)
+        try await settle()
+        editor.cutPauses(resources: resources)
+        try require(editor.requestedPauseThreshold != nil, "Cần giữ yêu cầu cắt trong lúc đang dò lời thoại.")
+        for _ in 0..<600 where editor.requestedPauseThreshold != nil { try await Task.sleep(for: .milliseconds(50)) }
+        try require(editor.requestedPauseThreshold == nil && editor.timeline?.blocks.count == 1
+                    && editor.timeline?.blocks.first?.isCombined == true && editor.duration < originalDuration - 1,
+                    "Yêu cầu cắt đang chờ phải gom đoạn ngay khi có kết quả dò lời thoại.")
+        guard let first = editor.automaticTimeline?.clips.first, let source = editor.source else {
+            throw CutError.message("Thiếu đoạn lời thoại đầu tiên.")
+        }
+        editor.undo()
+        try require(abs(editor.duration - originalDuration) < 0.001 && !editor.canSeparateClips,
+                    "Một lần hoàn tác phải bỏ cả thao tác cắt đang chờ và thao tác gom.")
+        editor.seek(to: first.source.start + first.source.duration / 2 - source.bounds.start)
+        editor.split()
+        guard let last = editor.timeline?.blocks.last, editor.timeline?.blocks.count == 2 else {
+            throw CutError.message("Thiếu hai khối chỉnh tay trước khi cắt khoảng nghỉ.")
+        }
+        editor.moveVideo(last.segment, near: 0)
+        editor.cutPauses()
+        try require(editor.timeline?.blocks.count == 2 && editor.timeline?.blocks.first?.isCombined == true
+                    && editor.timeline?.blocks.first?.segment.source.start == last.segment.source.start,
+                    "Cắt lần đầu phải giữ hai khối đã chia và thứ tự đã kéo bằng tay.")
+        print("PASS  Giữ thứ tự khi xóa đoạn, hoàn tác âm lượng, áp preset có cắt khoảng nghỉ")
+    }
+
+    @MainActor
+    private static func verifyCombinedClips(scratch: URL) async throws {
+        let file = scratch.appendingPathComponent("combine-source.mp4")
+        let takeFile = scratch.appendingPathComponent("inserted-take.mp4")
+        let store = ProjectStore(directory: scratch.appendingPathComponent("Dự án ghép clip"))
+        let editor = EditorModel(projectStore: store)
+        func settle(_ editor: EditorModel) async throws {
+            for _ in 0..<600 where editor.busy { try await Task.sleep(for: .milliseconds(50)) }
+            try require(!editor.busy && editor.error == nil, editor.error ?? "Dự án ghép clip xử lý quá lâu.")
+        }
+        editor.open(file, size: .original, autoCaptions: false)
+        try await settle(editor)
+        guard let id = try store.list().first?.id else { throw CutError.message("Thiếu dự án thử ghép clip.") }
+        try require(editor.newProject(), "Cần lưu dự án mẫu trước khi mở bản lưu cũ.")
+        let saved = try store.load(id)
+        let speech = (0..<320).map { index in
+            let time = 0.3 + Double(index) * 0.62
+            return Span(start: time, end: time + 0.1)
+        }
+        let captions = speech.map { Caption(text: "chào", span: $0) }
+        var settings = saved.settings
+        settings.minimumPause = 0.45
+        settings.pauseThreshold = 0.45
+        try store.save(ProjectSnapshot(id: id, name: saved.name, primary: saved.primary,
+            sourceDirectory: saved.sourceDirectory, video: VideoEdits(), placements: [], recordings: [], music: [],
+            settings: settings, appliedPauseThreshold: 0.45, speech: speech, captions: captions, primaryCaptionReady: true,
+            transcribedRecordings: [], originalRecording: false, timelineZoom: 1, playhead: 0,
+            exportFolder: nil, captionsAligned: true))
+        editor.openProject(id)
+        try await settle(editor)
+        guard let legacy = editor.timeline, let media = editor.source else { throw CutError.message("Thiếu video cũ.") }
+        try require(legacy.blocks.count == 320 && editor.canCombineClips, "Bản lưu cũ phải mở với đủ 320 đoạn chưa gom.")
+        let playerItem = editor.player.currentItem
+        editor.combineClips()
+        guard let combined = editor.timeline else { throw CutError.message("Thiếu kết quả ghép clip.") }
+        try require(combined.blocks.count == 1 && combined.blocks[0].isCombined && editor.canSeparateClips
+                    && combined.continuousClips == legacy.continuousClips && combined.duration == legacy.duration
+                    && combined.captionPositions(captions) == legacy.captionPositions(captions)
+                    && editor.player.currentItem === playerItem,
+                    "Gom phải giữ nguyên đoạn nguồn, thời lượng, mốc phụ đề và trình phát.")
+        var durations: [CMTime] = []
+        for (index, timeline) in [legacy, combined].enumerated() {
+            let output = scratch.appendingPathComponent("combine-\(index).mp4")
+            let edit = try VideoEdit(source: media, timeline: timeline, captions: captions, size: .original, framing: .fit)
+            try await edit.export(to: output) { _ in }
+            durations.append(try await AVURLAsset(url: output).load(.duration))
+        }
+        try require(durations[0] == durations[1] && abs(durations[0].seconds - legacy.duration) <= 1.0 / 30,
+                    "Hai tệp MP4 phải có cùng thời lượng trước và sau khi gom 320 đoạn.")
+        editor.undo()
+        try require(editor.timeline?.blocks.count == 320 && editor.player.currentItem === playerItem,
+                    "Hoàn tác gom phải hiện lại 320 đoạn ngay trên trình phát cũ.")
+        editor.redo()
+        editor.separateClips()
+        try require(editor.timeline?.blocks.count == 320, "Tách phải hiện đủ các đoạn bên trong.")
+        editor.undo()
+        try require(editor.timeline?.blocks.count == 1, "Hoàn tác Tách phải trả lại khối đã gom.")
+        editor.redo()
+        editor.combineClips()
+        editor.seek(to: 0.2)
+        editor.split()
+        try require(editor.timeline?.blocks.count == 2 && editor.timeline?.blocks.last?.isCombined == true
+                    && editor.timeline?.continuousClips == legacy.continuousClips,
+                    "C phải chia được giữa một đoạn nguồn trong khối gom thủ công.")
+        editor.undo()
+        editor.undo()
+
+        editor.cutPauses()
+        try require(editor.timeline?.blocks.count == 1 && editor.timeline?.continuousClips == legacy.continuousClips,
+                    "Trim Pauses cùng ngưỡng phải gom lại các đoạn do cắt tạo ra.")
+        editor.undo()
+        try require(editor.timeline?.blocks.count == 320, "Trim Pauses và gom phải dùng chung một bước hoàn tác.")
+        editor.redo()
+        let message = removedPausesMessage(legacy.shortenedBy)
+        try require(editor.pauseCutMessage == message, "Dòng báo phải ghi đúng thời lượng đã cắt.")
+
+        let a = legacy.clips[100], b = legacy.clips[220]
+        editor.seek(to: a.start)
+        editor.split()
+        try require(editor.timeline?.blocks.count == 2 && editor.timeline?.continuousClips == legacy.continuousClips,
+                    "C phải chia khối tại ranh giới giữa hai đoạn bên trong và giữ nguyên nội dung phát.")
+        editor.seek(to: b.start)
+        editor.split()
+        guard let three = editor.timeline?.blocks, three.count == 3 else { throw CutError.message("Chia lần hai phải có ba khối.") }
+        editor.select(.video(three[1].segment))
+        editor.deleteSelection()
+        try require(editor.timeline?.blocks.count == 2 && editor.timeline?.clips.count == 200,
+                    "D phải xóa toàn bộ 120 đoạn của khối giữa.")
+        editor.moveVideo(three[2].segment, near: 0)
+        let moved = editor.timeline?.clips
+        try require(editor.timeline?.blocks.first?.segment == three[2].segment, "Kéo phải đổi thứ tự cả khối.")
+        editor.undo()
+        try require(editor.timeline?.blocks.first?.segment == three[0].segment, "Hoàn tác kéo phải trả lại thứ tự.")
+        editor.redo()
+        try require(editor.timeline?.clips == moved, "Làm lại phải đổi thứ tự toàn bộ các đoạn trong khối.")
+
+        editor.importRecording(RecordingResult(url: takeFile, size: nil), at: editor.recordingPlacement())
+        try await settle(editor)
+        guard let take = editor.stagedRecordings.first else { throw CutError.message("Thiếu bản ghi trên Track 2.") }
+        editor.insertRecording(take.id, at: 0)
+        try require(editor.timeline?.blocks.first?.recordingID == take.id, "Cần chèn được bản ghi trước khối.")
+        editor.undo()
+        editor.insertRecording(take.id, at: editor.duration)
+        try require(editor.timeline?.blocks.last?.recordingID == take.id, "Cần chèn được bản ghi sau khối.")
+        editor.undo()
+        editor.insertRecording(take.id, at: 0.2)
+        guard let withTake = editor.timeline, withTake.blocks.count == 4 else {
+            throw CutError.message("Chèn bên trong phải tách khối thành hai bên bản ghi.")
+        }
+        try require(withTake.blocks[1].recordingID == take.id && editor.stagedRecordings.isEmpty,
+                    "Bản ghi phải chuyển từ Track 2 vào đúng giữa khối.")
+
+        editor.combineClips()
+        try require(editor.timeline?.blocks.count == 1 && editor.timeline?.clips == withTake.clips,
+                    "Gom lại phải bao gồm bản ghi và giữ thứ tự nguồn đã sửa.")
+        editor.minimumPause = 0.65
+        let deleted = Span(start: a.source.start, end: b.source.start)
+        try require(editor.duration > withTake.duration && editor.timeline?.blocks.count == 4
+                    && editor.timeline?.blocks[1].recordingID == take.id
+                    && editor.timeline?.kept.allSatisfy { $0.intersection(deleted) == nil } == true,
+                    "Tăng ngưỡng phải trả khoảng nghỉ, giữ thứ tự, chỗ chèn và phần đã xóa.")
+        editor.undo()
+        try require(editor.minimumPause == 0.45 && editor.timeline?.blocks.count == 1 && editor.timeline?.clips == withTake.clips,
+                    "Một lần hoàn tác phải trả lại ngưỡng cũ và khối đã gom.")
+        editor.redo()
+        editor.minimumPause = 0.45
+        try require(editor.timeline?.clips == withTake.clips && editor.timeline?.blocks.count == 4,
+                    "Giảm ngưỡng phải cắt lại đúng các khoảng nghỉ và giữ mọi ranh giới chỉnh tay.")
+        guard let selected = editor.timeline?.blocks.last, selected.isCombined else {
+            throw CutError.message("Cần có khối để kiểm tra Tách theo lựa chọn.")
+        }
+        editor.select(.video(selected.segment))
+        editor.separateClips()
+        try require(editor.timeline?.blocks.count == 103 && editor.timeline?.blocks.contains(where: \.isCombined) == true,
+                    "Tách khi có lựa chọn chỉ được mở khối đã chọn.")
+        editor.separateClips()
+        try require(editor.timeline?.blocks.count == editor.timeline?.clips.count,
+                    "Tách khi bỏ lựa chọn phải mở hết các khối còn lại.")
+        editor.cutPauses()
+        try require(editor.timeline?.blocks.count == 4 && editor.timeline?.clips == withTake.clips,
+                    "Cắt lại phải gom các đoạn do Trim Pauses tạo ra và giữ bốn khối chỉnh tay.")
+
+        editor.showProjectBrowser()
+        let duplicate = try store.duplicate(id)
+        for project in [id, duplicate] {
+            let reopened = EditorModel(projectStore: store)
+            reopened.openProject(project)
+            try await settle(reopened)
+            try require(reopened.timeline?.blocks.count == 4 && reopened.timeline?.clips == withTake.clips
+                        && reopened.pauseCutMessage != nil,
+                        "Mở lại dự án hoặc bản sao phải giữ các khối, nguồn phát và ngưỡng cắt.")
+            reopened.minimumPause = 0.65
+            try require(reopened.duration > withTake.duration,
+                        "Dự án đã lưu vẫn phải trả lại được khoảng nghỉ khi tăng ngưỡng.")
+        }
+        print("PASS  Gom và tách hơn 300 đoạn, xuất MP4, giữ chỉnh sửa khi đổi ngưỡng và mở lại dự án")
+    }
+
+    @MainActor
+    private static func checkShortcutsAndRecordingArea() throws {
+        let defaults = UserDefaults(suiteName: "cut-test-\(UUID().uuidString)")!
+        defer { defaults.removeObject(forKey: "shortcuts") }
+        let undo = Shortcut("z", .command), redo = Shortcut("z", [.command, .shift])
+        defaults.set(try JSONEncoder().encode(["delete": undo, "export": redo]), forKey: "shortcuts")
+        let store = ShortcutStore(defaults: defaults)
+        try require(store[.combineClips] == Shortcut("g", .option)
+                    && store[.separateClips] == Shortcut("g", [.option, .shift]),
+                    "Ghép và Tách phải có phím tắt mặc định riêng.")
+        try require(store[.delete] == CutCommand.delete.defaultShortcut && store[.export] == CutCommand.export.defaultShortcut,
+                    "Phím đã lưu trùng Hoàn tác hoặc Làm lại phải trở về mặc định.")
+        let custom = Shortcut("k", .command)
+        store.set(custom, for: .export)
+        store.set(undo, for: .export)
+        store.set(redo, for: .export)
+        try require(undo.reservedFor == "Undo" && redo.reservedFor == "Redo" && store[.export] == custom,
+                    "Không được gán phím Hoàn tác hoặc Làm lại cho lệnh khác.")
+
+        let frame = CGRect(x: 0, y: 0, width: 640, height: 480)
+        let windows = [AppWindow(id: 2, process: 1, frame: frame), AppWindow(id: 3, process: 1, frame: frame)]
+        let area = AppArea(window: 1, unit: CGRect(x: 0, y: 0, width: 0.5, height: 0.5))
+        try require(AppScene(windows: windows, area: area, displays: [(1, frame)]) == nil
+                    && AppScene(windows: windows, area: nil, displays: [(1, frame)]) != nil,
+                    "Mất cửa sổ đã chọn vùng không được tự chuyển sang quay cả ứng dụng.")
+        print("PASS  Giữ phím Hoàn tác và Làm lại, giữ phạm vi quay đã chọn")
     }
 
     private static func tone(_ frequency: Double, in data: Data, from start: Double, to end: Double) -> Double {
@@ -254,6 +555,61 @@ enum SelfTest {
         }
     }
 
+    private static func checkTimelineLookups() throws {
+        let clips = (0..<1_000).map { index in
+            let start = Double(index) * 5
+            return Span(start: start, end: start + Double(index % 4 + 1))
+        }
+        // Duplicate timestamps exercise the same tie rule as a linear nearest search.
+        let pictures = (0..<1_000).map { index in Span(start: Double(index / 2) * 9, end: 0) }
+        for index in 0..<4_000 {
+            let time = Double(index) * 1.25 - 4
+            let end = time + Double(index % 90 + 1)
+            let linearVisible = clips.indices.filter { clips[$0].end > time && clips[$0].start < end }
+            let linearHit = clips.firstIndex { $0.start <= time && time < $0.end }
+            let linearNearest = pictures.indices.min { abs(pictures[$0].start - time) < abs(pictures[$1].start - time) }
+            try require(Array(TimelineLookup.visible(clips, from: time, to: end, start: \.start, end: \.end)) == linearVisible,
+                        "Khoảng clip đang thấy phải khớp phép quét tuần tự ở mốc \(time).")
+            try require(TimelineLookup.hit(time, in: clips, start: \.start, end: \.end) == linearHit,
+                        "Vị trí bấm phải tìm đúng clip hoặc khoảng trống ở mốc \(time).")
+            try require(TimelineLookup.nearest(time, in: pictures, at: \.start) == linearNearest,
+                        "Ảnh gần nhất phải khớp phép quét tuần tự ở mốc \(time).")
+        }
+        let empty: [Span] = []
+        try require(TimelineLookup.visible(empty, from: 0, to: 100, start: \.start, end: \.end).isEmpty
+                    && TimelineLookup.hit(0, in: empty, start: \.start, end: \.end) == nil
+                    && TimelineLookup.nearest(0, in: empty, at: \.start) == nil,
+                    "Các phép tìm phải xử lý được track và danh sách ảnh trống.")
+
+        let speech = clips.map { Span(start: $0.start + 0.2, end: $0.end - 0.2) }
+        let timeline = CutTimeline(source: Span(start: 0, end: 5_000), speech: speech, minimumPause: 0.65)
+        guard timeline.blocks.count == 1_000, let moving = timeline.blocks.first else {
+            throw CutError.message("Cần 1.000 đoạn để thử tốc độ tra cứu và kéo.")
+        }
+        let clock = ContinuousClock()
+        let start = clock.now
+        var checksum = 0.0
+        for index in 0..<20_000 {
+            let time = Double(index % 5000) + 0.7
+            checksum += Double(TimelineLookup.visible(clips, from: time, to: time + 60, start: \.start, end: \.end).count)
+            checksum += Double(TimelineLookup.nearest(time, in: pictures, at: \.start) ?? 0)
+            checksum += timeline.movePosition(for: moving, near: time) ?? 0
+        }
+        try require(checksum > 0 && start.duration(to: clock.now) < .seconds(4),
+                    "20.000 lượt tìm vùng nhìn, ảnh và đích kéo trên 1.000 đoạn phải xong trong 4 giây.")
+        print("PASS  Tra vùng nhìn, ảnh gần nhất, vị trí bấm và đích kéo trên 1.000 đoạn")
+    }
+
+    private static func checkRemovedPausesMessage() throws {
+        let cases: [(Double, String)] = [(59.99, "59.99 s"), (60, "1 min 0 s"),
+                                        (1621.63, "27 min 2 s"), (3805, "1 h 3 min 25 s")]
+        for (seconds, label) in cases {
+            try require(removedPausesMessage(seconds) == "Removed \(label) of pauses from the original.",
+                        "Cách ghi thời lượng cắt ở mốc \(seconds) phải là \(label).")
+        }
+        print("PASS  Ghi thời lượng cắt bằng giây, phút và giờ")
+    }
+
     private static func checkTimelineAndProofreading(_ proofreader: VietnameseProofreader) throws {
         let bounds = Span(start: 0, end: 12)
         let speech = [Span(start: 1, end: 3), Span(start: 3.4, end: 6), Span(start: 9, end: 11)]
@@ -270,11 +626,31 @@ enum SelfTest {
                     && abs(shifted[1].span.start - 6.04) <= 1.0 / 30
                     && spans.allSatisfy { $0.span.end <= $1.span.start },
                     "Mốc phụ đề theo video đã cắt, một từ mỗi khung hình.")
+        let short = CutTimeline(source: Span(start: 0, end: 2), speech: [], minimumPause: nil)
+            .applying(VideoEdits(deletions: [Span(start: 0, end: 1), Span(start: 1.2, end: 2)]))
+        let line = "một hai ba bốn năm sáu bảy tám chín"
+        let crowded = short.captionsAt30FPS([Caption(text: line, span: Span(start: 0.5, end: 1.5))])
+        try require(crowded.count == 6 && crowded.map(\.text).joined(separator: " ") == line,
+                    "Sáu khung hình phụ đề phải giữ đủ chín từ đã gõ.")
         let retained = CutTimeline(source: bounds, speech: [], minimumPause: 0.65)
         let disabled = CutTimeline(source: bounds, speech: speech, minimumPause: nil)
         try require(retained.duration == 12 && disabled.duration == 12, "Giữ nguồn khi tắt cắt hoặc không có lời.")
 
         let span = Span(start: 0, end: 0.4)
+        let typed = "Các báo cáochuyên ngành tâm lý học, nâng cao hiệu suất.Tất cả đều dùng Facebook, deadline ở plancub.com."
+            + " Tôi khôngg biết làngười nào. Hoà và thuý vẫn đúng, hóan thì sai, tôi hoc nhiều, ngừơi ta."
+        let problems = proofreader.problems(in: typed) { ["deadline"].contains($0) }
+        let firsts = Dictionary(uniqueKeysWithValues: problems.map { ($0.word, $0.sure ? $0.choices[0] : "?") })
+        try require(firsts == ["cáochuyên": "cáo chuyên", "suất.Tất": "suất. Tất", "khôngg": "không", "làngười": "là người",
+                               "hóan": "hoán", "hoc": "?", "ngừơi": "người"], "Dò chữ dính và sai chính tả: \(firsts)")
+        try require(problems[0].before == "Các báo " && problems[0].after.hasPrefix(" ngành tâm lý"), "Sai đoạn quanh chữ: \(problems[0])")
+        let repaired = VietnameseProofreader.fix(typed + " cáochuyên cáochuyênn", with: ["cáochuyên": "cáo chuyên", "suất.Tất": "suất. Tất", "hoc": "hoc"])
+        try require(repaired.hasPrefix("Các báo cáo chuyên ngành") && repaired.contains("suất. Tất")
+                    && repaired.hasSuffix("cáo chuyên cáochuyênn"), "Sửa chữ trong văn bản: \(repaired)")
+        let addresses = "https://example.com/cáochuyên cáochuyên@example.com #cáochuyên www.example.com/cáochuyên"
+        let prose = VietnameseProofreader.fix("Các báo cáochuyên \(addresses) cáochuyên", with: ["cáochuyên": "cáo chuyên"])
+        try require(prose == "Các báo cáo chuyên \(addresses) cáo chuyên", "Sửa chữ thường phải giữ nguyên địa chỉ và hashtag.")
+
         let normalized = proofreader.review(Caption(text: "tie\u{0302}\u{0301}ng", span: span))
         let suggested = proofreader.review(Caption(text: "kêz", span: span))
         let correct = proofreader.review(Caption(text: "nghĩ", span: span))

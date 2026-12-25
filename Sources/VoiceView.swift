@@ -45,13 +45,11 @@ final class VoiceStudio: NSObject, ObservableObject, AVAudioPlayerDelegate {
     private var task: Task<Void, Never>?
     private var recorder: AVAudioRecorder?
     private var player: AVAudioPlayer?
+    var windowIsOpen = false
 
     init(store: VoiceStore = .local) {
         self.store = store
         super.init()
-        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { _ in
-            VoiceProcess.stopAll()
-        }
     }
 
     var voice: ClonedVoice? { voices.first { $0.id == selected } }
@@ -77,6 +75,7 @@ final class VoiceStudio: NSObject, ObservableObject, AVAudioPlayerDelegate {
             } catch {
                 if !Task.isCancelled { self.error = error.localizedDescription }
             }
+            self.task = nil
             self.work = nil
             load()
         }
@@ -99,12 +98,38 @@ final class VoiceStudio: NSObject, ObservableObject, AVAudioPlayerDelegate {
         perform(.installing) { [store, report] in try await store.install(progress: report) }
     }
 
+    /// Words to look at before the text is read, and what to write for each of them.
+    @Published private(set) var review: [TextProblem] = []
+    @Published var changes: [String: String] = [:]
+    private lazy var proofreader = Bundle.main.resourceURL.flatMap {
+        try? VietnameseProofreader(dictionary: $0.appendingPathComponent("vi.dic"))
+    }
+
+    /// Reads the text at once when it has no stuck or misspelled words. Otherwise it shows them first.
+    func check(_ text: String, format: VoiceFormat) {
+        guard work == nil, voice != nil else { return }
+        let checker = NSSpellChecker.shared
+        show(proofreader?.problems(in: text) { word in
+            checker.checkSpelling(of: word, startingAt: 0, language: "en", wrap: false, inSpellDocumentWithTag: 0, wordCount: nil).length == 0
+        } ?? [])
+        if review.isEmpty { read(text, format: format) }
+    }
+
+    func show(_ problems: [TextProblem]) {
+        review = problems
+        changes = Dictionary(uniqueKeysWithValues: problems.map { ($0.word, $0.sure ? $0.choices[0] : $0.word) })
+    }
+
+    func endReview() {
+        if !review.isEmpty { show([]) }
+    }
+
     func read(_ text: String, format: VoiceFormat) {
         guard let voice else { return }
         stopPlaying()
         perform(.reading) { [store, report] in
             let file = try await store.read(text, with: voice, format: format, progress: report)
-            self.play(file)
+            if self.windowIsOpen, !Task.isCancelled { self.play(file) }
         }
     }
 
@@ -265,35 +290,65 @@ final class VoiceStudio: NSObject, ObservableObject, AVAudioPlayerDelegate {
 }
 
 struct VoiceView: View {
+    static let initialSize = CGSize(width: 1040, height: 720)
+    static let minimumSize = CGSize(width: 820, height: 520)
+
     @ObservedObject var studio: VoiceStudio
     @ObservedObject var editor: EditorModel
     let podcast: PodcastStudio
     @AppStorage("voiceText") private var text = ""
     @AppStorage("voiceFormat") private var format = VoiceFormat.mp3
+    @AppStorage(VoiceTextSize.key) private var savedTextSize = VoiceTextSize.standard
+    @AppStorage("voiceFilesWidth") private var savedFilesWidth = 280.0
+    @GestureState private var filesDrag: CGFloat = 0
+
+    private var showsReader: Bool { studio.installed && !studio.showsNewVoice }
+    private var textSize: Int { VoiceTextSize.restored(savedTextSize) }
+    private var filesWidth: CGFloat { clampedFilesWidth(savedFilesWidth + filesDrag) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            if !studio.installed {
-                setup
-            } else if studio.showsNewVoice {
-                newVoice
+        Group {
+            if showsReader {
+                HStack(spacing: 0) {
+                    files.frame(width: filesWidth)
+                    filesDivider
+                    reader
+                }
             } else {
-                reader
-            }
-            if let error = studio.error {
-                Text(error).font(.system(size: 11)).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 12) {
+                    if studio.installed { newVoice } else { setup }
+                    errorMessage
+                }
+                .frame(maxWidth: 550)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .padding(16)
-        .frame(minWidth: 460, maxWidth: .infinity, minHeight: 420, maxHeight: .infinity, alignment: .topLeading)
+        .frame(minWidth: Self.minimumSize.width, maxWidth: .infinity,
+               minHeight: Self.minimumSize.height, maxHeight: .infinity)
+        .background {
+            VoiceWindowInput(changeTextSize: showsReader ? changeTextSize : nil)
+                .accessibilityHidden(true)
+        }
         .background(Color(nsColor: .windowBackgroundColor))
+        .preferredColorScheme(.dark)
         .font(.system(size: 12))
         .controlSize(.small)
         .tint(.gray)
-        .onAppear(perform: studio.load)
+        .onAppear {
+            studio.windowIsOpen = true
+            studio.load()
+        }
         .onDisappear {
+            studio.windowIsOpen = false
             studio.stopPlaying()
             if studio.recordsVoice || studio.draft != nil { studio.cancelNewVoice() }
+        }
+    }
+
+    @ViewBuilder private var errorMessage: some View {
+        if let error = studio.error {
+            Text(error).font(.system(size: 11)).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -311,7 +366,7 @@ struct VoiceView: View {
                     .keyboardShortcut(.defaultAction)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(maxWidth: .infinity)
     }
 
     private var newVoice: some View {
@@ -399,77 +454,210 @@ struct VoiceView: View {
         }
     }
 
-    @ViewBuilder private var reader: some View {
-        HStack(spacing: 8) {
-            Picker("Voice", selection: $studio.selected) {
-                ForEach(studio.voices) { Text($0.name).tag($0.id) }
+    private var files: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Audio Files").fontWeight(.semibold).accessibilityAddTraits(.isHeader)
+                Spacer()
+                icon("folder", "Open Cut Voice in Finder", action: studio.openFolder)
             }
-            .labelsHidden()
-            .fixedSize()
-            icon("plus", "New Voice") { studio.addingVoice = true }
-            icon("trash", "Move This Voice to the Trash", action: studio.removeVoice)
-            Spacer()
-            Picker("Format", selection: $format) {
-                ForEach(VoiceFormat.allCases, id: \.self) { Text($0.rawValue.uppercased()).tag($0) }
-            }
-            .labelsHidden()
-            .fixedSize()
-            .help("File format")
-        }
-        .disabled(studio.work != nil)
-        TextEditor(text: $text)
-            .font(.system(size: 14))
-            .lineSpacing(3)
-            .scrollContentBackground(.hidden)
-            .padding(8)
-            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
-            .overlay(alignment: .topLeading) {
-                if text.isEmpty {
-                    Text("Type or paste the text to read")
-                        .font(.system(size: 14)).foregroundStyle(.tertiary)
-                        .padding(.leading, 13).padding(.top, 8)
-                        .allowsHitTesting(false)
+            if studio.readings.isEmpty {
+                Text("Audio you create appears here.").foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 5) {
+                        ForEach(studio.readings, id: \.self) { row($0) }
+                    }
                 }
             }
-            .accessibilityLabel("Text to read")
-            .frame(minHeight: 150)
-        if studio.work == .reading {
-            activity(studio.progress > 0 ? "Reading…" : "Loading voice…")
-        } else {
-            HStack {
-                Button { studio.read(text, format: format) } label: {
+        }
+        .frame(maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private var filesDivider: some View {
+        Rectangle().fill(.primary.opacity(0.13)).frame(width: 1)
+            .frame(width: 20)
+            .contentShape(Rectangle())
+            .pointerStyle(.columnResize)
+            .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .updating($filesDrag) { value, drag, _ in drag = value.translation.width }
+                .onEnded { savedFilesWidth = clampedFilesWidth(savedFilesWidth + $0.translation.width) })
+            .focusable()
+            .onKeyPress(.leftArrow) {
+                adjustFilesWidth(by: -10)
+                return .handled
+            }
+            .onKeyPress(.rightArrow) {
+                adjustFilesWidth(by: 10)
+                return .handled
+            }
+            .accessibilityLabel("Audio Files Width")
+            .accessibilityValue("\(Int(filesWidth)) points")
+            .accessibilityAdjustableAction { direction in
+                switch direction {
+                case .increment: adjustFilesWidth(by: 10)
+                case .decrement: adjustFilesWidth(by: -10)
+                @unknown default: break
+                }
+            }
+            .help("Drag or use the arrow keys to resize Audio Files")
+    }
+
+    private func clampedFilesWidth(_ width: CGFloat) -> CGFloat { min(max(width, 230), 380) }
+
+    private func adjustFilesWidth(by change: CGFloat) {
+        savedFilesWidth = clampedFilesWidth(savedFilesWidth + change)
+    }
+
+    private var reader: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            readerControls
+            writingArea
+            if !studio.review.isEmpty {
+                review
+            } else if studio.work == .reading {
+                activity(studio.progress > 0 ? "Reading…" : "Loading voice…")
+            } else {
+                Button { studio.check(text, format: format) } label: {
                     Label("Create Audio", systemImage: "waveform")
                 }
                 .buttonStyle(CutButtonStyle())
                 .keyboardShortcut(.return, modifiers: .command)
                 .help("Read the text into an audio file (⌘↩). Closing heavy apps makes this faster.")
                 .disabled(text.allSatisfy(\.isWhitespace) || studio.voice == nil)
-                Spacer()
-                icon("folder", "Open Cut Voice in Finder", action: studio.openFolder)
             }
+            errorMessage
         }
-        if !studio.readings.isEmpty {
-            ScrollView {
-                LazyVStack(spacing: 4) {
-                    ForEach(studio.readings, id: \.self) { row($0) }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private var readerControls: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Picker("Voice", selection: $studio.selected) {
+                    ForEach(studio.voices) { Text($0.name).lineLimit(1).tag($0.id) }
                 }
+                .labelsHidden()
+                .frame(maxWidth: 220)
+                .help(studio.voice?.name ?? "Voice")
+                icon("plus", "New Voice") { studio.addingVoice = true }
+                icon("trash", "Move This Voice to the Trash", action: studio.removeVoice)
             }
-            .frame(height: min(CGFloat(studio.readings.count) * 36 + (openReading ? 28 : 0), 176))
+            .disabled(studio.work != nil)
+            Spacer(minLength: 4)
+            HStack(spacing: 4) {
+                icon("textformat.size.smaller", "Smaller Text", help: "Smaller Text (⌘−)") { changeTextSize(.smaller) }
+                    .disabled(textSize == VoiceTextSize.limits.lowerBound)
+                icon("textformat.size.larger", "Larger Text", help: "Larger Text (⌘+). Reset with ⌘0") { changeTextSize(.larger) }
+                    .disabled(textSize == VoiceTextSize.limits.upperBound)
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Text Size")
+            .accessibilityValue("\(textSize) points")
+            Picker("Format", selection: $format) {
+                ForEach(VoiceFormat.allCases, id: \.self) { Text($0.rawValue.uppercased()).tag($0) }
+            }
+            .labelsHidden()
+            .fixedSize()
+            .help("File format")
+            .disabled(studio.work != nil)
         }
     }
 
-    private var openReading: Bool { studio.playing.map(studio.readings.contains) ?? false }
+    private func changeTextSize(_ change: VoiceTextSize.Change) {
+        let next = VoiceTextSize.changed(savedTextSize, by: change)
+        if next != savedTextSize { savedTextSize = next }
+    }
+
+    private var writingArea: some View {
+        let size = CGFloat(textSize)
+        return GeometryReader { geometry in
+            // About 75 characters at an average glyph width of half an em.
+            let inset = CGSize(width: max(20, (geometry.size.width - size * 37.5) / 2), height: 16)
+            VoiceTextEditor(text: $text, size: size, inset: inset)
+                .overlay(alignment: .topLeading) {
+                    if text.isEmpty {
+                        Text("Type or paste the text to read")
+                            .font(.system(size: size)).foregroundStyle(.tertiary)
+                            .padding(.horizontal, inset.width).padding(.top, inset.height)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
+        }
+        .frame(minHeight: 150, maxHeight: .infinity)
+        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .onChange(of: text) { studio.endReview() }
+    }
+
+    private var review: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(studio.review.count == 1 ? "Check 1 word before reading" : "Check \(studio.review.count) words before reading")
+                .fontWeight(.semibold)
+            ScrollView {
+                LazyVStack(spacing: 2) {
+                    ForEach(studio.review) { problem in
+                        HStack(spacing: 8) {
+                            (Text(problem.before).foregroundColor(.secondary)
+                                + Text(problem.word).fontWeight(.semibold).underline()
+                                + Text(problem.after).foregroundColor(.secondary))
+                                .lineLimit(1).truncationMode(.middle)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Picker("Replace \(problem.word)", selection: Binding {
+                                studio.changes[problem.word] ?? problem.word
+                            } set: { studio.changes[problem.word] = $0 }) {
+                                ForEach(problem.choices, id: \.self) { Text($0).tag($0) }
+                                Divider()
+                                Text("Keep “\(problem.word)”").tag(problem.word)
+                            }
+                            .labelsHidden()
+                            .frame(width: 170, alignment: .trailing)
+                        }
+                        .frame(height: 26)
+                    }
+                }
+            }
+            .frame(height: min(CGFloat(studio.review.count) * 28, 168))
+            HStack {
+                Button {
+                    let fixed = VietnameseProofreader.fix(text, with: studio.changes)
+                    studio.endReview()
+                    text = fixed
+                    studio.read(fixed, format: format)
+                } label: {
+                    Label(studio.changes.contains { $0.key != $0.value } ? "Fix and Create Audio" : "Create Audio", systemImage: "waveform")
+                }
+                .buttonStyle(CutButtonStyle())
+                .keyboardShortcut(.return, modifiers: .command)
+                .help("Change these words in the text and read it (⌘↩)")
+                Spacer()
+                Button("Cancel", action: studio.endReview)
+                    .buttonStyle(CutButtonStyle())
+                    .keyboardShortcut(.cancelAction)
+                    .help("Go back to the text (Esc)")
+            }
+        }
+        .padding(10)
+        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+    }
 
     private func row(_ file: URL) -> some View {
         let open = studio.playing == file, playing = studio.isPlaying(file)
         let name = file.lastPathComponent
-        return VStack(spacing: 0) {
+        return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
                 icon(playing ? "pause.fill" : "play.fill", playing ? "Pause" : "Play") { studio.togglePlaying(file) }
-                Text(name).lineLimit(1).truncationMode(.middle).frame(maxWidth: .infinity, alignment: .leading)
-                    .frame(minHeight: 32)
+                Text(name).lineLimit(2).truncationMode(.middle)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .help(name)
                     .contentShape(Rectangle())
                     .onDrag { NSItemProvider(contentsOf: file) ?? NSItemProvider() }
+            }
+            HStack(spacing: 6) {
+                Spacer(minLength: 0)
                 if editor.duration > 0 {
                     icon("plus", "Add to the timeline at the playhead") {
                         Task {
@@ -485,10 +673,10 @@ struct VoiceView: View {
                 icon("magnifyingglass", "Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([file]) }
                 icon("trash", "Move to Trash") { studio.trash(file) }
             }
-            .frame(minHeight: 32)
-            if open { scrubber.frame(height: 28, alignment: .top) }
+            if open { scrubber.frame(height: 22) }
         }
         .padding(.horizontal, 7)
+        .padding(.vertical, 6)
         .background(Color.primary.opacity(open ? 0.085 : 0.03), in: RoundedRectangle(cornerRadius: 6))
     }
 
@@ -532,11 +720,145 @@ struct VoiceView: View {
         .frame(height: 24)
     }
 
-    private func icon(_ name: String, _ label: String, action: @escaping () -> Void) -> some View {
+    private func icon(_ name: String, _ label: String, help: String? = nil, action: @escaping () -> Void) -> some View {
         Button(action: action) { Image(systemName: name).font(.system(size: 10)) }
             .buttonStyle(CutButtonStyle(iconOnly: true))
             .accessibilityLabel(label)
-            .help(label)
+            .help(help ?? label)
+    }
+}
+
+private struct VoiceTextEditor: NSViewRepresentable {
+    @Binding var text: String
+    let size: CGFloat
+    let inset: CGSize
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSTextView.scrollableTextView()
+        let view = scroll.documentView as! NSTextView
+        scroll.drawsBackground = false
+        view.drawsBackground = false
+        view.isRichText = false
+        view.textContainerInset = inset
+        view.textContainer?.lineFragmentPadding = 0
+        view.setAccessibilityLabel("Text to read")
+        view.string = text
+        view.allowsUndo = true
+        view.delegate = context.coordinator
+        view.textStorage?.delegate = context.coordinator
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        guard let view = scroll.documentView as? NSTextView else { return }
+        if view.textContainerInset != inset { view.textContainerInset = inset }
+        let coordinator = context.coordinator
+        coordinator.text = $text
+        coordinator.setSize(size, in: view)
+        if view.string != text {
+            view.insertText(text, replacementRange: NSRange(location: 0, length: view.string.utf16.count))
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate, NSTextStorageDelegate {
+        var text: Binding<String>?
+        private var size: CGFloat?
+        private var attributes: [NSAttributedString.Key: Any] = [:]
+
+        func setSize(_ size: CGFloat, in view: NSTextView) {
+            guard self.size != size else { return }
+            self.size = size
+            let font = NSFont.systemFont(ofSize: size)
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineSpacing = (font.ascender - font.descender + font.leading) * 0.35
+            attributes = [.font: font, .paragraphStyle: paragraph]
+            view.defaultParagraphStyle = paragraph
+            // Restyle the existing storage to keep the selection and the text undo history.
+            if let storage = view.textStorage, storage.length > 0 {
+                storage.addAttributes(attributes, range: NSRange(location: 0, length: storage.length))
+            }
+            view.typingAttributes.merge(attributes) { _, new in new }
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard let view = notification.object as? NSTextView, let text, text.wrappedValue != view.string else { return }
+            text.wrappedValue = view.string
+        }
+
+        func textStorage(_ storage: NSTextStorage, willProcessEditing mask: NSTextStorageEditActions,
+                         range: NSRange, changeInLength delta: Int) {
+            // Undo can restore characters with the attributes they had at the time of deletion.
+            if mask.contains(.editedCharacters), range.length > 0 { storage.addAttributes(attributes, range: range) }
+        }
+    }
+}
+
+private struct VoiceWindowInput: NSViewRepresentable {
+    let changeTextSize: ((VoiceTextSize.Change) -> Void)?
+
+    func makeNSView(context: Context) -> Anchor {
+        let view = Anchor()
+        view.monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak view] event in
+            let handled = MainActor.assumeIsolated {
+                guard let view, let window = view.window, event.window === window, window.isKeyWindow,
+                      window.attachedSheet == nil, let changeTextSize = view.changeTextSize else { return false }
+                let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control, .function])
+                switch (event.charactersIgnoringModifiers, modifiers) {
+                case ("-", .command): changeTextSize(.smaller)
+                case ("=", .command), ("+", .command), ("+", [.command, .shift]): changeTextSize(.larger)
+                case ("0", .command): changeTextSize(.reset)
+                default: return false
+                }
+                return true
+            }
+            return handled ? nil : event
+        }
+        return view
+    }
+
+    func updateNSView(_ view: Anchor, context: Context) { view.changeTextSize = changeTextSize }
+
+    static func dismantleNSView(_ view: Anchor, coordinator: ()) {
+        if let monitor = view.monitor { NSEvent.removeMonitor(monitor) }
+    }
+
+    final class Anchor: NSView {
+        var monitor: Any?
+        var changeTextSize: ((VoiceTextSize.Change) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let window else { return }
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let window, self?.window === window else { return }
+                self?.fit(window)
+            }
+        }
+
+        private func fit(_ window: NSWindow) {
+            guard !window.styleMask.contains(.fullScreen), let screen = window.screen ?? NSScreen.main else { return }
+            let visible = screen.visibleFrame
+            var frame = window.frame
+            let defaults = UserDefaults.standard
+            let expandedKey = "voiceWindowExpanded"
+            if !defaults.bool(forKey: expandedKey) {
+                let content = window.contentRect(forFrameRect: frame)
+                // The old narrow frame may already have been raised to the new minimum by SwiftUI.
+                if content.width <= VoiceView.minimumSize.width {
+                    let size = CGSize(width: VoiceView.initialSize.width, height: max(content.height, VoiceView.initialSize.height))
+                    frame.size = window.frameRect(forContentRect: CGRect(origin: .zero, size: size)).size
+                    frame.origin = CGPoint(x: window.frame.midX - frame.width / 2, y: window.frame.midY - frame.height / 2)
+                }
+                defaults.set(true, forKey: expandedKey)
+            }
+            frame.size.width = min(frame.width, visible.width)
+            frame.size.height = min(frame.height, visible.height)
+            frame.origin.x = min(max(frame.minX, visible.minX), visible.maxX - frame.width)
+            frame.origin.y = min(max(frame.minY, visible.minY), visible.maxY - frame.height)
+            if frame != window.frame { window.setFrame(frame, display: true) }
+        }
     }
 }
 

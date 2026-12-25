@@ -25,7 +25,8 @@ c07c59aca742fe8f53384a3da4d8a3b3fd98ddc77066dd4bd35b51e08c34a72f 3221772935 mode
 if [[ -d "$destination" ]]; then exit 0; fi
 mkdir -p "$work"
 free=$(df -k "$work" | awk 'NR == 2 { print $4 }')
-if (( free < 6000000 )); then
+downloaded=$(du -sk "$work" | awk 'NR == 1 { print $1 }')
+if (( free + downloaded < 6000000 )); then
     echo "The voice engine needs 6 GB of free space." >&2
     exit 1
 fi

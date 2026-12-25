@@ -21,6 +21,13 @@ struct Shortcut: Codable, Hashable {
     private static let supported: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
     private var flags: NSEvent.ModifierFlags { NSEvent.ModifierFlags(rawValue: modifiers) }
 
+    var reservedFor: String? {
+        guard key.lowercased() == "z" else { return nil }
+        if flags == .command { return "Undo" }
+        if flags == [.command, .shift] { return "Redo" }
+        return nil
+    }
+
     var label: String {
         (flags.contains(.control) ? "⌃" : "") + (flags.contains(.option) ? "⌥" : "")
             + (flags.contains(.shift) ? "⇧" : "") + (flags.contains(.command) ? "⌘" : "")
@@ -39,7 +46,7 @@ struct Shortcut: Codable, Hashable {
 
 enum CutCommand: String, CaseIterable, Identifiable {
     case newProject, projects, openVideo, export, recorder, pauseRecording, voice, podcast
-    case play, split, delete, trimPauses, zoomFit
+    case play, split, delete, combineClips, separateClips, trimPauses, zoomFit
     case videoTab, audioTab, captionsTab, filtersTab, presetsTab
     case fullHD, hd, square, portrait, landscape, original, fill, fit
     case recordScreen, recordApp, recordWebcam, recordBoth
@@ -73,6 +80,8 @@ enum CutCommand: String, CaseIterable, Identifiable {
         case .play: ("Play or Pause", Shortcut(" "))
         case .split: ("Split", Shortcut("c"))
         case .delete: ("Delete Clip", Shortcut("d"))
+        case .combineClips: ("Combine Clips", Shortcut("g", .option))
+        case .separateClips: ("Separate Clips", Shortcut("g", [.option, .shift]))
         case .trimPauses: ("Trim Pauses", Shortcut("t", [.command, .shift]))
         case .zoomFit: ("Fit Timeline", Shortcut("0", .command))
         case .videoTab: ("Video", Shortcut("1", .option))
@@ -128,7 +137,10 @@ final class ShortcutStore: ObservableObject {
         custom = defaults.data(forKey: Self.key).flatMap { try? JSONDecoder().decode([String: Shortcut].self, from: $0) } ?? [:]
     }
 
-    subscript(command: CutCommand) -> Shortcut { custom[command.rawValue] ?? command.defaultShortcut }
+    subscript(command: CutCommand) -> Shortcut {
+        guard let shortcut = custom[command.rawValue], shortcut.reservedFor == nil else { return command.defaultShortcut }
+        return shortcut
+    }
 
     var isCustomized: Bool { !custom.isEmpty }
 
@@ -142,6 +154,7 @@ final class ShortcutStore: ObservableObject {
     }
 
     func set(_ shortcut: Shortcut, for command: CutCommand) {
+        guard shortcut.reservedFor == nil else { return }
         custom[command.rawValue] = shortcut == command.defaultShortcut ? nil : shortcut
         save()
     }

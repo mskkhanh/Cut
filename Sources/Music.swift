@@ -3,25 +3,13 @@ import Foundation
 import UniformTypeIdentifiers
 
 struct LibrarySong: Codable, Identifiable, Sendable {
-    var id: URL { download?.url ?? url }
+    var id: URL { url }
     let title: String
     let artist: String
     let style: String
     let source: URL?
     let license: String?
     let url: URL
-    var duration: Double?
-    var download: ArchiveDownload?
-
-    var isLocal: Bool {
-        guard let download else { return true }
-        return (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) == download.bytes
-    }
-}
-
-struct ArchiveDownload: Codable, Sendable {
-    let url: URL
-    let bytes: Int
 }
 
 struct MusicSource: @unchecked Sendable {
@@ -113,48 +101,17 @@ struct MusicClip: Identifiable, Sendable {
 }
 
 enum MusicLibrary {
-    enum ImportSource {
-        case personal, youtube
-    }
-
-    private struct ArchiveEntry: Decodable {
-        let filename: String
-        let title: String
-        let artist: String
-        let style: String
-        let duration: Double
-        let bytes: Int
-        let credit: URL
-    }
-
-    private static let archiveURL = URL(string: "https://archive.org/download/abook-music-freepd-cc0/")!
-    static let youtubeAudioLibrary = URL(string: "https://www.youtube.com/audiolibrary")!
-
     private static var directory: URL {
         URL.applicationSupportDirectory.appendingPathComponent("Cut/Music", isDirectory: true)
     }
 
-    private static var archiveDirectory: URL { directory.appendingPathComponent("Archive", isDirectory: true) }
-
-    private static func importDirectory(for source: ImportSource) -> URL {
-        source == .youtube ? directory.appendingPathComponent("YouTube", isDirectory: true) : directory
-    }
-
-    static func archive(in resources: URL) throws -> [LibrarySong] {
-        let catalog = resources.appendingPathComponent("Music/archive.json")
-        let entries = try JSONDecoder().decode([ArchiveEntry].self, from: Data(contentsOf: catalog))
-        return entries.map { entry in
-            LibrarySong(title: entry.title, artist: entry.artist, style: entry.style, source: entry.credit,
-                        license: "CC0 1.0", url: archiveDirectory.appendingPathComponent(entry.filename),
-                        duration: entry.duration, download: ArchiveDownload(
-                            url: archiveURL.appendingPathComponent(entry.filename), bytes: entry.bytes
-                        ))
-        }
+    private static func importDirectories(in directory: URL) -> [URL] {
+        [directory, directory.appendingPathComponent("YouTube", isDirectory: true)]
     }
 
     static func trashStoredCopy(of song: LibrarySong) throws {
         let folder = song.url.deletingLastPathComponent().standardizedFileURL.path
-        guard [directory, archiveDirectory, importDirectory(for: .youtube)]
+        guard importDirectories(in: directory)
             .contains(where: { $0.standardizedFileURL.path == folder }) else {
             throw CutError.message("This file is outside the Cut music library.")
         }
@@ -164,55 +121,26 @@ enum MusicLibrary {
         }
     }
 
-    static func ensureLocal(_ song: LibrarySong, session: URLSession = .shared) async throws {
-        guard let download = song.download, !song.isLocal else { return }
-        let request = URLRequest(url: download.url, timeoutInterval: 45)
-        let (temporary, response) = try await session.download(for: request)
+    static func imported(in directory: URL = MusicLibrary.directory) throws -> [LibrarySong] {
         let files = FileManager.default
-        defer { try? files.removeItem(at: temporary) }
-        guard let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode),
-              (try temporary.resourceValues(forKeys: [.fileSizeKey]).fileSize) == download.bytes else {
-            throw CutError.message("Internet Archive returned an incomplete file. Try downloading again.")
-        }
-        try Task.checkCancellation()
-        let folder = song.url.deletingLastPathComponent()
-        try files.createDirectory(at: folder, withIntermediateDirectories: true)
-        let staged = folder.appendingPathComponent(".\(UUID().uuidString).mp3")
-        defer { try? files.removeItem(at: staged) }
-        try files.moveItem(at: temporary, to: staged)
-        _ = try await MusicSource(song: localSong(staged))
-        try Task.checkCancellation()
-        if song.isLocal { return }
-
-        if files.fileExists(atPath: song.url.path) {
-            _ = try files.replaceItemAt(song.url, withItemAt: staged)
-        } else {
-            do {
-                try files.moveItem(at: staged, to: song.url)
-            } catch where song.isLocal {}
-        }
-    }
-
-    static func imported(from source: ImportSource = .personal) throws -> [LibrarySong] {
-        let files = FileManager.default
-        let folder = importDirectory(for: source)
-        guard files.fileExists(atPath: folder.path) else { return [] }
-        return try files.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentTypeKey],
-                                             options: [.skipsHiddenFiles])
-            .filter { (try? $0.resourceValues(forKeys: [.contentTypeKey]).contentType?.conforms(to: .audio)) == true }
+        return try importDirectories(in: directory)
+            .filter { files.fileExists(atPath: $0.path) }
+            .flatMap { try files.contentsOfDirectory(at: $0, includingPropertiesForKeys: [.contentTypeKey],
+                                                    options: [.skipsHiddenFiles]) }
+            .filter(isAudioFile)
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
-            .map { localSong($0, from: source) }
+            .map(localSong)
     }
 
-    static func importFile(_ url: URL, from source: ImportSource = .personal) async throws -> LibrarySong {
-        _ = try await MusicSource(song: localSong(url, from: source))
+    static func importFile(_ url: URL, into folder: URL = MusicLibrary.directory) async throws -> LibrarySong {
+        guard isAudioFile(url) else { throw CutError.message("Choose an audio file.") }
+        _ = try await MusicSource(song: localSong(url))
         let files = FileManager.default
-        let folder = importDirectory(for: source)
         try files.createDirectory(at: folder, withIntermediateDirectories: true)
         let basename = url.deletingPathExtension().lastPathComponent
         let suffix = url.pathExtension
         var destination = folder.appendingPathComponent(url.lastPathComponent)
-        if url.standardizedFileURL == destination.standardizedFileURL { return localSong(destination, from: source) }
+        if url.standardizedFileURL == destination.standardizedFileURL { return localSong(destination) }
 
         var index = 2
         while files.fileExists(atPath: destination.path) {
@@ -223,13 +151,15 @@ enum MusicLibrary {
         defer { try? files.removeItem(at: staged) }
         try files.copyItem(at: url, to: staged)
         try files.moveItem(at: staged, to: destination)
-        return localSong(destination, from: source)
+        return localSong(destination)
     }
 
-    private static func localSong(_ url: URL, from source: ImportSource = .personal) -> LibrarySong {
-        let youtube = source == .youtube
+    private static func isAudioFile(_ url: URL) -> Bool {
+        url.isFileURL && (try? url.resourceValues(forKeys: [.contentTypeKey]).contentType?.conforms(to: .audio)) == true
+    }
+
+    private static func localSong(_ url: URL) -> LibrarySong {
         return LibrarySong(title: url.deletingPathExtension().lastPathComponent, artist: "",
-                           style: youtube ? "YouTube Audio Library" : "Local File",
-                           source: youtube ? youtubeAudioLibrary : nil, license: nil, url: url)
+                           style: "Local File", source: nil, license: nil, url: url)
     }
 }

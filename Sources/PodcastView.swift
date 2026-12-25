@@ -19,6 +19,7 @@ final class PodcastStudio: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published private(set) var wave: PodcastWave?
     @Published private(set) var preview: PodcastArt?
     @Published private(set) var progress: Double?
+    @Published private(set) var pendingDraft: (draft: PodcastDraft, size: OutputSize)?
     @Published private(set) var playing = false
     @Published var error: String?
     @Published var size = OutputSize(rawValue: UserDefaults.standard.string(forKey: "podcastSize") ?? "") ?? .landscape {
@@ -157,21 +158,28 @@ final class PodcastStudio: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     // MARK: Video
 
-    func create(completed: @escaping @MainActor (PodcastDraft, OutputSize) -> Void) {
+    func create() {
         guard canCreate, let audio else { return }
         pause()
         error = nil
         progress = 0
         let size = size
-        making = Task {
+        making = Task { [self] in
+            defer { making = nil }
             do {
                 let video = try await PodcastDraft.makeVideo(audio: audio, size: size) { value in
-                    Task { @MainActor [weak self] in if self?.progress != nil { self?.progress = value } }
+                    Task { @MainActor [weak self = self] in if self?.making != nil { self?.progress = value } }
                 }
-                progress = nil
-                completed(PodcastDraft(voice: audio.deletingPathExtension().lastPathComponent, video: video,
-                                       avatar: pictures[.avatar] == nil ? nil : file(for: .avatar),
-                                       picture: pictures[.background] == nil ? nil : file(for: .background)), size)
+                let draft = PodcastDraft(voice: audio.deletingPathExtension().lastPathComponent, video: video,
+                                         avatar: pictures[.avatar] == nil ? nil : file(for: .avatar),
+                                         picture: pictures[.background] == nil ? nil : file(for: .background))
+                if Task.isCancelled {
+                    try? FileManager.default.removeItem(at: video.deletingLastPathComponent())
+                    progress = nil
+                    return
+                }
+                progress = 1
+                pendingDraft = (draft, size)
             } catch {
                 if !Task.isCancelled { self.error = error.localizedDescription }
                 progress = nil
@@ -179,13 +187,23 @@ final class PodcastStudio: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
     }
 
-    func cancel() { making?.cancel() }
+    func didOpenDraft() {
+        pendingDraft = nil
+        progress = nil
+    }
+
+    func cancel() {
+        making?.cancel()
+        if let pendingDraft {
+            try? FileManager.default.removeItem(at: pendingDraft.draft.video.deletingLastPathComponent())
+            didOpenDraft()
+        }
+    }
 }
 
 struct PodcastView: View {
     @ObservedObject var studio: PodcastStudio
     @ObservedObject var editor: EditorModel
-    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         HStack(alignment: .top, spacing: 16) {
@@ -276,12 +294,16 @@ struct PodcastView: View {
             Spacer(minLength: 0)
             if let progress = studio.progress {
                 HStack(spacing: 8) {
-                    ProgressView(value: progress).accessibilityLabel("Creating video")
+                    if studio.pendingDraft != nil {
+                        Text("Waiting for the editor…").foregroundStyle(.secondary)
+                    } else {
+                        ProgressView(value: progress).accessibilityLabel("Creating video")
+                    }
                     icon("xmark", "Cancel", action: studio.cancel).keyboardShortcut(.cancelAction)
                 }
                 .frame(height: 24)
             } else {
-                Button { studio.create(completed: open) } label: {
+                Button(action: studio.create) {
                     Label("Create Video", systemImage: "film")
                 }
                 .buttonStyle(CutButtonStyle())
@@ -290,11 +312,6 @@ struct PodcastView: View {
                 .disabled(!studio.canCreate || editor.busy)
             }
         }
-    }
-
-    private func open(_ draft: PodcastDraft, size: OutputSize) {
-        editor.open(draft.video, size: size, framing: .fill, podcast: draft)
-        openWindow(id: "editor")
     }
 
     private func section(_ title: String, @ViewBuilder content: () -> some View) -> some View {
@@ -373,39 +390,50 @@ struct PodcastAvatarHandle: View {
             let full = editor.outputDimensions
             let shown = proxy.size.width / full.width
             let layout = editor.movingLayout ?? editor.podcastLayout
-            let area = layout.avatarArea(in: full)
+            let sentence = editor.podcastSentenceLayout
+            let area = layout.avatarArea(in: full, sentence: sentence)
             let side = area.width * shown
             let active = hovering.wrappedValue || editor.movingLayout != nil
-            ZStack {
-                ZStack {
-                    if editor.movingLayout != nil {
-                        Circle().fill(.black.opacity(0.55))
-                        if let avatar = editor.podcast?.avatar {
-                            Image(decorative: avatar, scale: 1).resizable().scaledToFill()
-                                .frame(width: side / 1.62, height: side / 1.62).clipShape(Circle())
-                        }
-                    }
-                    Circle().strokeBorder(.white.opacity(active ? 0.7 : 0), style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
+            let dragImage = editor.podcastDragImage(width: proxy.size.width)
+            ZStack(alignment: .topLeading) {
+                if let sentence, let dragImage {
+                    Image(decorative: dragImage, scale: 1).resizable()
+                        .frame(width: proxy.size.width, height: proxy.size.height)
+                        .frame(height: (full.height - sentence.band.maxY) * shown, alignment: .top)
+                        .clipped()
+                        .allowsHitTesting(false)
                 }
-                .contentShape(Circle())
-                .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .named("podcast"))
-                    .onChanged { move(by: $0.translation, shown: shown, full: full) }
-                    .onEnded { _ in finish() })
-                Circle().fill(.white).frame(width: 11, height: 11)
-                    .overlay { Circle().strokeBorder(.black.opacity(0.4), lineWidth: 1) }
-                    .opacity(active ? 1 : 0)
-                    .padding(7)
-                    .contentShape(Rectangle())
-                    .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .named("podcast"))
-                        .onChanged { resize(to: $0.location, shown: shown, full: full) }
+                ZStack {
+                    ZStack {
+                        if editor.movingLayout != nil && dragImage == nil {
+                            Circle().fill(.black.opacity(0.55))
+                            if let avatar = editor.podcast?.avatar {
+                                Image(decorative: avatar, scale: 1).resizable().scaledToFill()
+                                    .frame(width: side / 1.62, height: side / 1.62).clipShape(Circle())
+                            }
+                        }
+                        Circle().strokeBorder(.white.opacity(active ? 0.7 : 0), style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
+                    }
+                    .contentShape(Circle())
+                    .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .named("podcast"))
+                        .onChanged { move(by: $0.translation, shown: shown, full: full) }
                         .onEnded { _ in finish() })
-                    .help("Drag to resize")
-                    .position(x: side * (0.5 + Self.handle), y: side * (0.5 + Self.handle))
+                    Circle().fill(.white).frame(width: 11, height: 11)
+                        .overlay { Circle().strokeBorder(.black.opacity(0.4), lineWidth: 1) }
+                        .opacity(active ? 1 : 0)
+                        .padding(7)
+                        .contentShape(Rectangle())
+                        .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .named("podcast"))
+                            .onChanged { resize(to: $0.location, shown: shown, full: full) }
+                            .onEnded { _ in finish() })
+                        .help("Drag to resize")
+                        .position(x: side * (0.5 + Self.handle), y: side * (0.5 + Self.handle))
+                }
+                .frame(width: side, height: side)
+                .onHover { hovering.wrappedValue = $0 }
+                .help("Drag to move the avatar")
+                .position(x: area.midX * shown, y: area.midY * shown)
             }
-            .frame(width: side, height: side)
-            .onHover { hovering.wrappedValue = $0 }
-            .help("Drag to move the avatar")
-            .position(x: area.midX * shown, y: area.midY * shown)
         }
         .coordinateSpace(name: "podcast")
         .accessibilityElement()
@@ -414,21 +442,29 @@ struct PodcastAvatarHandle: View {
 
     private func move(by distance: CGSize, shown: Double, full: CGSize) {
         var layout = editor.podcastLayout
-        let start = layout.avatarArea(in: full)
+        let sentence = editor.podcastSentenceLayout
+        let start = layout.avatarArea(in: full, sentence: sentence)
         layout.position = CGPoint(x: (start.midX + distance.width / shown) / full.width,
                                   y: (start.midY + distance.height / shown) / full.height)
-        // Stop at the edges, so the avatar does not wait there on the way back.
-        let end = layout.avatarArea(in: full)
-        layout.position = CGPoint(x: end.midX / full.width, y: end.midY / full.height)
+        if sentence == nil {
+            let end = layout.avatarArea(in: full)
+            layout.position = CGPoint(x: end.midX / full.width, y: end.midY / full.height)
+        } else if let point = layout.position {
+            layout.position = CGPoint(x: min(1, max(0, point.x)), y: min(1, max(0, point.y)))
+        }
         editor.movingLayout = layout
     }
 
     private func resize(to point: CGPoint, shown: Double, full: CGSize) {
         var layout = editor.podcastLayout
-        let area = layout.avatarArea(in: full)
-        layout.position = CGPoint(x: area.midX / full.width, y: area.midY / full.height)
+        let sentence = editor.podcastSentenceLayout
+        let area = layout.avatarArea(in: full, sentence: sentence)
+        if sentence == nil { layout.position = CGPoint(x: area.midX / full.width, y: area.midY / full.height) }
         let distance = max(point.x / shown - area.midX, point.y / shown - area.midY)
-        let scale = editor.podcastLayout.scale * distance / (area.width * Self.handle)
+        var unit = layout
+        unit.scale = 1
+        let widthPerScale = sentence == nil ? area.width / layout.effectiveScale(in: full) : unit.radius(in: full) * 0.72 * 3.24
+        let scale = distance / (max(1, widthPerScale) * Self.handle)
         layout.scale = min(PodcastLayout.scales.upperBound, max(PodcastLayout.scales.lowerBound, scale))
         editor.movingLayout = layout
     }
@@ -439,24 +475,29 @@ struct PodcastAvatarHandle: View {
 /// The look of a podcast: template, words and avatar size.
 struct PodcastControls: View {
     @ObservedObject var editor: EditorModel
+    @FocusState private var focusedField: EditorModel.ContinuousEdit?
 
     var body: some View {
         let layout = editor.movingLayout ?? editor.podcastLayout
+        let size = editor.outputDimensions
+        let scale = layout.effectiveScale(in: size)
         VStack(alignment: .leading, spacing: 9) {
             Divider().padding(.vertical, 1)
             Text("Template")
-            HStack(spacing: 5) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4), spacing: 7) {
                 ForEach(PodcastTemplate.allCases) { template in card(template, selected: layout.template == template) }
             }
             if editor.podcastPicture != nil && layout.template != .plain {
                 Text("Your picture covers the template's background.")
                     .font(.system(size: 10)).foregroundStyle(.secondary)
             }
-            field("Episode", "Episode 1", Binding { editor.podcastLayout.episode } set: { editor.setPodcastText(episode: $0) })
-            field("Title", "Title of this episode", Binding { editor.podcastLayout.title } set: { editor.setPodcastText(title: $0) })
+            field("Episode", "Episode 1", .podcastEpisode,
+                  Binding { editor.podcastLayout.episode } set: { editor.setPodcastText(episode: $0) })
+            field("Title", "Title of this episode", .podcastTitle,
+                  Binding { editor.podcastLayout.title } set: { editor.setPodcastText(title: $0) })
             HStack(spacing: 8) {
                 Text("Avatar").frame(width: 52, alignment: .leading)
-                Slider(value: Binding { layout.scale } set: { value in
+                Slider(value: Binding { scale } set: { value in
                     var next = editor.movingLayout ?? editor.podcastLayout
                     next.scale = value
                     editor.movingLayout = next
@@ -464,22 +505,29 @@ struct PodcastControls: View {
                     if !editing, let next = editor.movingLayout { editor.setPodcastLayout(next) }
                 }
                 .accessibilityLabel("Avatar size")
-                Text(layout.scale.formatted(.percent.precision(.fractionLength(0))))
+                Text(scale.formatted(.percent.precision(.fractionLength(0))))
                     .font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
                     .frame(width: 34, alignment: .trailing)
                 Button {
                     var next = editor.podcastLayout
                     next.position = nil
-                    next.scale = 1
+                    next.scale = nil
                     editor.setPodcastLayout(next)
                 } label: { Image(systemName: "arrow.counterclockwise").font(.system(size: 10)) }
                     .buttonStyle(CutButtonStyle(iconOnly: true))
                     .accessibilityLabel("Reset the avatar")
                     .help("Reset the avatar's place and size")
-                    .disabled(layout.position == nil && layout.scale == 1)
+                    .disabled(layout.position == nil && scale == PodcastLayout.defaultScale(in: size))
             }
         }
         .tint(.gray)
+        .onChange(of: focusedField) { old, new in
+            if let old { editor.setContinuousEdit(old, editing: false) }
+            if let new { editor.setContinuousEdit(new, editing: true) }
+        }
+        .onDisappear {
+            if let focusedField { editor.setContinuousEdit(focusedField, editing: false) }
+        }
     }
 
     private func card(_ template: PodcastTemplate, selected: Bool) -> some View {
@@ -487,7 +535,7 @@ struct PodcastControls: View {
             var next = editor.podcastLayout
             next.template = template
             next.position = nil
-            next.scale = 1
+            next.scale = nil
             editor.setPodcastLayout(next)
         } label: {
             VStack(spacing: 3) {
@@ -497,7 +545,7 @@ struct PodcastControls: View {
                         Image(decorative: picture, scale: 1).resizable().scaledToFill()
                     }
                 }
-                .frame(width: 58, height: 33)
+                .aspectRatio(16 / 9, contentMode: .fit)
                 .clipShape(RoundedRectangle(cornerRadius: 4))
                 .overlay {
                     RoundedRectangle(cornerRadius: 4).strokeBorder(Color.primary.opacity(selected ? 0.8 : 0.15), lineWidth: selected ? 1.5 : 1)
@@ -511,10 +559,11 @@ struct PodcastControls: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    private func field(_ name: String, _ example: String, _ text: Binding<String>) -> some View {
+    private func field(_ name: String, _ example: String, _ field: EditorModel.ContinuousEdit, _ text: Binding<String>) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(name).frame(width: 52, alignment: .leading)
             TextField(example, text: text, axis: .vertical).lineLimit(1...3).textFieldStyle(.roundedBorder).accessibilityLabel(name)
+                .focused($focusedField, equals: field)
         }
     }
 }

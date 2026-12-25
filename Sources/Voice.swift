@@ -84,13 +84,17 @@ struct VoiceStore: Sendable {
         return ClonedVoice(folder: folder, name: name)
     }
 
-    private static func transcribe(_ sample: URL, in folder: URL) async throws -> String {
+    private static func whisperFiles() throws -> (cli: URL, model: URL) {
         let resources = try package().deletingLastPathComponent()
+        return (resources.deletingLastPathComponent().appendingPathComponent("Helpers/whisper-cli"),
+                resources.appendingPathComponent("ggml-large-v3-turbo-q5_0.bin"))
+    }
+
+    private static func transcribe(_ sample: URL, in folder: URL) async throws -> String {
+        let whisper = try whisperFiles()
         let output = folder.appendingPathComponent("heard")
         try await VoiceProcess.run(
-            resources.deletingLastPathComponent().appendingPathComponent("Helpers/whisper-cli"),
-            ["-m", resources.appendingPathComponent("ggml-large-v3-turbo-q5_0.bin").path,
-             "-l", "auto", "-nt", "-np", "-otxt", "-of", output.path, "-f", sample.path]
+            whisper.cli, ["-m", whisper.model.path, "-l", "auto", "-nt", "-np", "-otxt", "-of", output.path, "-f", sample.path]
         ) { _ in }
         return try String(contentsOf: output.appendingPathExtension("txt"), encoding: .utf8)
             .split(whereSeparator: \.isWhitespace).joined(separator: " ")
@@ -112,7 +116,9 @@ struct VoiceStore: Sendable {
             try? files.removeItem(at: script)
         }
         try text.write(to: script, atomically: true, encoding: .utf8)
-        try await run("speak", [voice.sample.path, voice.words.path, script.path, staged.path], progress: progress)
+        let whisper = try Self.whisperFiles()
+        try await run("speak", [voice.sample.path, voice.words.path, script.path, staged.path,
+                                whisper.cli.path, whisper.model.path], progress: progress)
         let name = Self.title(of: text)
         var result = output.appendingPathComponent(name).appendingPathExtension(format.rawValue)
         var index = 2
@@ -206,6 +212,27 @@ struct VoiceStore: Sendable {
 
 enum VoiceFormat: String, CaseIterable {
     case mp3, wav
+}
+
+enum VoiceTextSize {
+    enum Change { case smaller, larger, reset }
+
+    static let key = "voiceTextSize"
+    static let standard = 18
+    static let limits = 12...36
+
+    static func restored(_ saved: Int) -> Int {
+        min(max(saved, limits.lowerBound), limits.upperBound)
+    }
+
+    static func changed(_ saved: Int, by change: Change) -> Int {
+        let size = restored(saved)
+        switch change {
+        case .smaller: return restored(size - 2)
+        case .larger: return restored(size + 2)
+        case .reset: return standard
+        }
+    }
 }
 
 /// Runs one engine command. Cancelling the task or quitting Cut stops the process.

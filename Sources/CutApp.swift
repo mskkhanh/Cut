@@ -11,11 +11,12 @@ struct CutApp: App {
     @StateObject private var recorder = RecordingController()
     @StateObject private var voice = VoiceStudio()
     @StateObject private var podcast = PodcastStudio()
+    @Environment(\.openWindow) private var openWindow
     @ObservedObject private var shortcuts = ShortcutStore.shared
     private var showExportOptions = State<Bool>(initialValue: false)
-    private var exportRequest = State<(project: UUID, jobs: [VideoExportJob], destination: PublishDestination)?>(initialValue: nil)
-    private var publishRequest = State<PublishRequest?>(initialValue: nil)
-    private var studioFile = State<URL?>(initialValue: nil)
+    private var exportRequest = State<(project: UUID, jobs: [VideoExportJob], plan: PublishPlan)?>(initialValue: nil)
+    private var publishing = State<PublishRequest?>(initialValue: nil)
+    private var publishDestination = State<PublishDestination?>(initialValue: nil)
     private var pendingRecording = State<(result: RecordingResult, placement: EditorModel.RecordingPlacement?)?>(initialValue: nil)
     private var recordingPlacement = State<EditorModel.RecordingPlacement?>(initialValue: nil)
 
@@ -31,31 +32,28 @@ struct CutApp: App {
                 titleBar
                 Divider()
                 if editor.showsProjects {
-                    ProjectBrowser(editor: editor, disabled: recorder.isBusy, newProject: newProject,
+                    ProjectBrowser(editor: editor, disabled: { projectActionsDisabled }, newProject: newProject,
                                    openProject: openProject)
                 } else {
-                    EditorView(editor: editor, podcast: podcast)
+                    EditorView(editor: editor, podcast: podcast, openVideo: openVideo)
                 }
             }
             .ignoresSafeArea(.container, edges: .top)
             .frame(minWidth: 842, minHeight: 665)
-            .navigationTitle(windowTitle)
+            .navigationTitle(editor.windowTitle)
+            .tint(.gray)
             .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
-            .task { editor.reloadProjects() }
-            .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
-                editor.flushProject(force: !editor.showsProjects)
+            .onAppear {
+                delegate.editor = editor
+                delegate.voice = voice
             }
+            .task { editor.reloadProjects() }
             .alert("Cut", isPresented: Binding(get: { editor.error != nil }, set: { if !$0 { editor.error = nil } })) {
                 Button("OK", role: .cancel) { editor.error = nil }
             } message: {
                 Text(editor.error ?? "")
             }
-            .onOpenURL {
-                if !recorder.isBusy {
-                    recorder.close()
-                    editor.open($0)
-                }
-            }
+            .onOpenURL(perform: openVideo)
             .onChange(of: editor.busy) { _, busy in
                 if !busy, let recording = pendingRecording.wrappedValue {
                     pendingRecording.wrappedValue = nil
@@ -64,18 +62,30 @@ struct CutApp: App {
             }
             .sheet(isPresented: showExportOptions.projectedValue, onDismiss: startExport) {
                 let project = editor.projectID
-                let source = editor.source?.url
-                let name = source?.deletingPathExtension().lastPathComponent ?? "Video"
                 let directory = editor.lastExportFolder ?? editor.exportSourceDirectory ?? .moviesDirectory
-                ExportOptions(initialSize: editor.size, sizes: editor.outputSizes, name: name + "-Cut", directory: directory,
+                ExportOptions(initialSize: editor.size, sizes: editor.outputSizes, name: editor.defaultExportName, directory: directory,
                               sourceSize: editor.source?.originalOutputDimensions,
-                              connections: connections) { jobs, destination in
-                    exportRequest.wrappedValue = (project, jobs, destination)
+                              connections: connections) { jobs, plan in
+                    exportRequest.wrappedValue = (project, jobs, plan)
                     showExportOptions.wrappedValue = false
                 }
             }
-            .sheet(item: publishRequest.projectedValue, onDismiss: finishPublishing) { request in
-                PublishSheet(request: request) { file in studioFile.wrappedValue = file }
+            .sheet(item: publishDestination.projectedValue, onDismiss: finishPublishing) { destination in
+                if let request = publishing.wrappedValue {
+                    PublishSheet(request: request, destination: destination) { title in
+                        publishing.wrappedValue?.title = title
+                    } openSpotifyAfterDismissal: { file in
+                        if let exported = ProjectExport(file) { editor.recordProjectExports([exported], for: request.project) }
+                        publishing.wrappedValue?.spotifyFile = file
+                    }
+                }
+            }
+        }
+        .onChange(of: canOpenPendingPodcast, initial: true) { _, ready in
+            if ready, let pending = podcast.pendingDraft,
+               editor.open(pending.draft.video, size: pending.size, framing: .fill, podcast: pending.draft) {
+                podcast.didOpenDraft()
+                openWindow(id: "editor")
             }
         }
         .windowStyle(.hiddenTitleBar)
@@ -84,13 +94,13 @@ struct CutApp: App {
             CommandGroup(replacing: .newItem) {
                 Button("New Project", action: newProject)
                     .keyboardShortcut(shortcuts[.newProject].keyboardShortcut)
-                    .disabled(editor.busy || recorder.isBusy)
+                    .disabled(projectActionsDisabled)
                 Button("Projects", action: showProjects)
                     .keyboardShortcut(shortcuts[.projects].keyboardShortcut)
-                    .disabled(editor.showsProjects || editor.busy || recorder.isBusy)
+                    .disabled(editor.showsProjects || projectActionsDisabled)
                 Button("Open Video…", action: openVideo)
                     .keyboardShortcut(shortcuts[.openVideo].keyboardShortcut)
-                    .disabled(editor.busy || recorder.isBusy)
+                    .disabled(projectActionsDisabled)
                 Button("Recording Toolbar", action: showRecorder)
                     .keyboardShortcut(shortcuts[.recorder].keyboardShortcut)
                     .disabled(!canUseRecorder)
@@ -105,10 +115,22 @@ struct CutApp: App {
                     .keyboardShortcut(shortcuts[.export].keyboardShortcut)
                     .disabled(!editor.canExport || recorder.isBusy)
             }
+            CommandGroup(after: .pasteboard) {
+                Divider()
+                Button("Combine Clips", action: editor.combineClips)
+                    .keyboardShortcut(shortcuts[.combineClips].keyboardShortcut)
+                    .disabled(!editor.canCombineClips || editor.showsProjects)
+                Button("Separate Clips", action: editor.separateClips)
+                    .keyboardShortcut(shortcuts[.separateClips].keyboardShortcut)
+                    .disabled(!editor.canSeparateClips || editor.showsProjects)
+                Button("Trim Pauses", action: editor.cutPauses)
+                    .keyboardShortcut(shortcuts[.trimPauses].keyboardShortcut)
+                    .disabled(!editor.canTrimPauses || editor.showsProjects)
+            }
         }
 
         Window("Voice", id: "voice") { VoiceView(studio: voice, editor: editor, podcast: podcast) }
-            .defaultSize(width: 520, height: 560)
+            .defaultSize(VoiceView.initialSize).windowResizability(.contentMinSize)
             .defaultLaunchBehavior(.suppressed)
 
         Window("Podcast", id: "podcast") { PodcastView(studio: podcast, editor: editor) }
@@ -120,7 +142,7 @@ struct CutApp: App {
 
     private var titleBar: some View {
         HStack(spacing: 8) {
-            Text(windowTitle)
+            Text(editor.windowTitle)
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -135,7 +157,7 @@ struct CutApp: App {
                     .focusEffectDisabled()
                     .accessibilityLabel("Projects")
                     .commandHelp(.projects)
-                    .disabled(editor.busy || recorder.isBusy)
+                    .disabled(projectActionsDisabled)
             }
             recordButton
             VoiceButton { Image(systemName: "waveform") }
@@ -153,21 +175,24 @@ struct CutApp: App {
         .controlSize(.mini)
     }
 
-    private var windowTitle: String {
-        editor.showsProjects ? "Cut" : editor.source?.url.lastPathComponent ?? "Cut"
+    private var projectActionsDisabled: Bool {
+        editor.busy || recorder.isBusy || showExportOptions.wrappedValue || publishing.wrappedValue != nil
     }
 
     private func showProjects() {
+        guard !projectActionsDisabled else { return }
         recorder.close()
         editor.showProjectBrowser()
     }
 
     private func newProject() {
+        guard !projectActionsDisabled else { return }
         recorder.close()
         editor.newProject()
     }
 
     private func openProject(_ id: UUID) {
+        guard !projectActionsDisabled else { return }
         recorder.close()
         editor.openProject(id)
     }
@@ -180,12 +205,24 @@ struct CutApp: App {
         .focusEffectDisabled()
         .accessibilityLabel("Open Video")
         .commandHelp(.openVideo)
-        .disabled(editor.busy || recorder.isBusy)
+        .disabled(projectActionsDisabled)
     }
 
     private func openVideo() {
+        guard !projectActionsDisabled else { return }
         recorder.close()
         editor.choose()
+    }
+
+    private func openVideo(_ url: URL) {
+        guard !projectActionsDisabled else { return }
+        recorder.close()
+        editor.open(url)
+    }
+
+    private var canOpenPendingPodcast: Bool {
+        podcast.pendingDraft != nil && !editor.busy && editor.error == nil && !editor.projectSaveFailed && !recorder.isBusy
+            && pendingRecording.wrappedValue == nil && !showExportOptions.wrappedValue && publishing.wrappedValue == nil
     }
 
     private var recordButton: some View {
@@ -207,7 +244,7 @@ struct CutApp: App {
 
     private var canUseRecorder: Bool {
         recorder.phase.isRecording || (!recorder.isBusy && !editor.busy &&
-            !showExportOptions.wrappedValue && publishRequest.wrappedValue == nil)
+            !showExportOptions.wrappedValue && publishing.wrappedValue == nil)
     }
 
     private func showRecorder() {
@@ -252,7 +289,7 @@ struct CutApp: App {
     }
 
     private func showExport() {
-        guard editor.canExport, !recorder.isBusy else { return }
+        guard editor.canExport, !recorder.isBusy, publishing.wrappedValue == nil else { return }
         recorder.close()
         connections.load()
         showExportOptions.wrappedValue = true
@@ -262,30 +299,76 @@ struct CutApp: App {
         guard let request = exportRequest.wrappedValue else { return }
         exportRequest.wrappedValue = nil
         guard request.project == editor.projectID else { return }
-        if request.destination == .local {
+        guard let destination = request.plan.current else {
             editor.export(request.jobs)
             return
         }
+        let title = editor.podcastTitle
+        let sourceSize = editor.source?.originalOutputDimensions
+        let youtube = connections.youtube
         editor.export(request.jobs) { files in
             guard !files.isEmpty else { return }
-            publishRequest.wrappedValue = PublishRequest(destination: request.destination, files: files,
-                                                        youtube: connections.youtube, tiktok: connections.tiktok)
+            publishing.wrappedValue = PublishRequest(project: request.project, plan: request.plan, files: files, youtube: youtube,
+                                                     title: title, cover: editor.exportedCovers?.youtube,
+                                                     youtubeFile: PublishPlan.youtubeFile(in: files, jobs: request.jobs, sourceSize: sourceSize))
+            publishDestination.wrappedValue = destination
         }
     }
 
     private func finishPublishing() {
-        if let file = studioFile.wrappedValue {
-            studioFile.wrappedValue = nil
+        guard var request = publishing.wrappedValue else { return }
+        request.plan.advance()
+        if let next = request.plan.current {
+            publishing.wrappedValue = request
+            publishDestination.wrappedValue = next
+            return
+        }
+        publishing.wrappedValue = nil
+        if let file = request.spotifyFile {
             NSWorkspace.shared.activateFileViewerSelecting([file])
-            NSWorkspace.shared.open(PublishingConnections.tiktokStudio)
+            NSWorkspace.shared.open(SpotifyEpisode.newEpisode)
         } else {
-            editor.revealExport()
+            NSWorkspace.shared.activateFileViewerSelecting(request.files)
         }
     }
 }
 
 /// Cut quits with its window, except while the window is hidden for a recording.
+@MainActor
 private final class CutAppDelegate: NSObject, NSApplicationDelegate {
+    weak var editor: EditorModel?
+    weak var voice: VoiceStudio?
+    private var quitting = false
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if quitting { return .terminateLater }
+        quitting = true
+        if let editor, !editor.flushProject(force: !editor.showsProjects) {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Cut could not save this project."
+            alert.informativeText = editor.error ?? ""
+            editor.error = nil
+            alert.addButton(withTitle: "Keep Editing")
+            alert.addButton(withTitle: "Quit Without Saving")
+            guard alert.runModal() == .alertSecondButtonReturn else {
+                quitting = false
+                return .terminateCancel
+            }
+        }
+        guard let voice, voice.work != nil else { return .terminateNow }
+        voice.cancel()
+        Task {
+            let clock = ContinuousClock()
+            let deadline = clock.now + .seconds(3)
+            while voice.work != nil, clock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         !RecordingController.hidesEditor
     }
@@ -299,21 +382,23 @@ private struct ExportOptions: View {
     private var tags = State<String>(initialValue: "")
     private var choosingFolder = State<Bool>(initialValue: false)
     private var folderError = State<String?>(initialValue: nil)
-    private var destination = State<PublishDestination>(initialValue: .local)
+    private var youtube: State<Bool>
+    private var spotify = State(initialValue: true)
     private var settingUp = State<Bool>(initialValue: false)
     @ObservedObject var connections: PublishingConnections
     let sizes: [OutputSize]
     let sourceSize: CGSize?
-    let continueExport: ([VideoExportJob], PublishDestination) -> Void
+    let continueExport: ([VideoExportJob], PublishPlan) -> Void
 
     init(initialSize: OutputSize, sizes: [OutputSize], name: String, directory: URL, sourceSize: CGSize?,
          connections: PublishingConnections,
-         continueExport: @escaping ([VideoExportJob], PublishDestination) -> Void) {
+         continueExport: @escaping ([VideoExportJob], PublishPlan) -> Void) {
         selected = State(initialValue: [initialSize])
         self.name = State(initialValue: name)
         self.directory = State(initialValue: directory)
         self.connections = connections
-        self.sizes = sizes
+        youtube = State(initialValue: connections.youtube != nil)
+        self.sizes = sizes.filter { $0 != .hd || initialSize == .hd }
         self.sourceSize = sourceSize
         self.continueExport = continueExport
     }
@@ -329,16 +414,16 @@ private struct ExportOptions: View {
     }
 
     var body: some View {
-        if settingUp.wrappedValue {
-            PublishingSetup(connections: connections) { settingUp.wrappedValue = false }
-        } else {
-            options
+        Group {
+            if settingUp.wrappedValue {
+                PublishingSetup(connections: connections) { settingUp.wrappedValue = false }
+            } else {
+                options
+            }
         }
-    }
-
-    private var needsConnection: Bool {
-        let target = destination.wrappedValue
-        return (target == .youtube || target == .tiktok) && connections.accountName(for: target) == nil
+        .onChange(of: connections.youtube?.id) { _, account in
+            youtube.wrappedValue = account != nil
+        }
     }
 
     private var options: some View {
@@ -377,11 +462,23 @@ private struct ExportOptions: View {
             Divider()
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(sizes) { size in
-                    Toggle(size.menuLabel(for: sourceSize), isOn: Binding(get: { selected.wrappedValue.contains(size) }, set: { enabled in
+                    let label = size.menuLabel(for: sourceSize)
+                    Toggle(isOn: Binding(get: { selected.wrappedValue.contains(size) }, set: { enabled in
                         if enabled { selected.wrappedValue.insert(size) }
                         else { selected.wrappedValue.remove(size) }
-                    }))
+                    })) {
+                        HStack(spacing: 8) {
+                            Text(label).layoutPriority(1)
+                            Spacer(minLength: 0)
+                            if let use = size.suggestedUse {
+                                Text(use).font(.callout).foregroundStyle(.secondary)
+                            }
+                        }
+                        .lineLimit(1)
+                        .contentShape(Rectangle())
+                    }
                     .toggleStyle(.checkbox)
+                    .accessibilityLabel(size.suggestedUse.map { "\(label), \($0)" } ?? label)
                 }
             }
             Divider()
@@ -391,25 +488,27 @@ private struct ExportOptions: View {
                     Spacer()
                     Button("Connections…") { settingUp.wrappedValue = true }
                 }
-                Picker("After Export", selection: destination.projectedValue) {
-                    ForEach(PublishDestination.allCases) { target in Text(target.rawValue).tag(target) }
+                HStack(spacing: 16) {
+                    Toggle("Save Locally", isOn: .constant(true))
+                        .disabled(true)
+                        .help("The video is always saved in Location")
+                    Toggle("YouTube", isOn: youtube.projectedValue)
+                        .disabled(connections.youtube == nil)
+                    Toggle("Spotify", isOn: spotify.projectedValue)
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .controlSize(.small)
-                .focusEffectDisabled()
+                .toggleStyle(.checkbox)
             }
-            if let account = connections.accountName(for: destination.wrappedValue) {
-                Text(account).font(.caption).foregroundStyle(.secondary)
-            } else if needsConnection {
-                Text("Set up your connection to upload after export.").font(.caption).foregroundStyle(.secondary)
+            if connections.youtube == nil {
+                Text("Connect YouTube to upload after export.").font(.caption).foregroundStyle(.secondary)
+            } else if youtube.wrappedValue, let account = connections.youtube {
+                Text("YouTube: \(account.name)").font(.caption).foregroundStyle(.secondary)
             }
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Export", action: submit)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(selected.wrappedValue.isEmpty || !validName || needsConnection)
+                    .disabled(selected.wrappedValue.isEmpty || !validName)
             }
         }
         .padding(20)
@@ -435,13 +534,24 @@ private struct ExportOptions: View {
             .filter { !$0.isEmpty && seen.insert($0.lowercased()).inserted }
         continueExport(VideoExportJob.plan(sizes: chosenSizes, name: baseName, folder: directory.wrappedValue,
                                           tags: finderTags, sourceSize: sourceSize),
-                       destination.wrappedValue)
+                       PublishPlan(youtubeConnected: connections.youtube != nil,
+                                   youtube: youtube.wrappedValue, spotify: spotify.wrappedValue))
+    }
+}
+
+private struct PlaybackReadout: View {
+    @ObservedObject var clock: PlaybackClock
+    let end: Double
+
+    var body: some View {
+        Text(cutClock(clock.time) + " / " + cutClock(end))
     }
 }
 
 struct EditorView: View {
     @ObservedObject var editor: EditorModel
     let podcast: PodcastStudio
+    let openVideo: (URL) -> Void
     @Environment(\.openWindow) private var openWindow
     @ObservedObject private var shortcuts = ShortcutStore.shared
     @StateObject private var library = MusicLibraryModel()
@@ -479,7 +589,6 @@ struct EditorView: View {
         .background { EditingShortcuts(editor: editor).frame(width: 0, height: 0) }
         .font(.system(size: 12))
         .buttonStyle(CutButtonStyle())
-        .tint(Color(red: 0.24, green: 0.36, blue: 0.90))
         .onChange(of: editor.isPlaying) { _, playing in
             if playing && editor.musicPreviewID == nil { library.stop() }
         }
@@ -494,7 +603,7 @@ struct EditorView: View {
             .accessibilityLabel(editor.isPlaying ? "Pause" : "Play")
             .commandHelp(.play)
             .disabled(!editor.canPlay)
-            Text(cutClock(editor.currentTime) + " / " + cutClock(editor.playbackEnd))
+            PlaybackReadout(clock: editor.playbackClock, end: editor.playbackEnd)
                 .font(.system(size: 10, weight: .medium, design: .monospaced))
             Spacer()
             Menu {
@@ -520,11 +629,14 @@ struct EditorView: View {
                     Text("Volume")
                     Spacer()
                     Slider(value: Binding(get: { editor.selectedMusicClip?.volume ?? 0.2 },
-                                          set: editor.setSelectedMusicVolume), in: 0...1)
+                                          set: editor.setSelectedMusicVolume), in: 0...1) { editing in
+                        editor.setContinuousEdit(.musicVolume, editing: editing)
+                    }
                         .frame(width: 93)
                         .accessibilityLabel("Selected clip volume")
                         .accessibilityValue(selected.volume.formatted(.percent))
                         .disabled(editor.busy)
+                        .onDisappear { editor.setContinuousEdit(.musicVolume, editing: false) }
                     Text(selected.volume.formatted(.percent))
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(.secondary)
@@ -576,7 +688,7 @@ struct EditorView: View {
                     }
                     if editor.hoveringDrop {
                         Rectangle()
-                            .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [5, 4]))
+                            .strokeBorder(.secondary, style: StrokeStyle(lineWidth: 2, dash: [5, 4]))
                             .allowsHitTesting(false)
                     }
                 }
@@ -593,7 +705,7 @@ struct EditorView: View {
                             podcast.use(url)
                             openWindow(id: "podcast")
                         } else {
-                            editor.open(url)
+                            openVideo(url)
                         }
                     }
                 }
@@ -714,45 +826,50 @@ struct EditorView: View {
         VStack(alignment: .leading, spacing: 10) {
             playbackControls
             Divider().padding(.bottom, 4)
-            VStack(spacing: 9) {
-                HStack {
-                    Text("Size")
-                    Spacer()
-                    sizeButtons
-                }
-                HStack {
-                    Text("Framing")
-                    Spacer()
-                    CutSegments(title: "Framing", items: [
-                        .init(value: .fill, label: Framing.fill.label, command: .fill),
-                        .init(value: .fit, label: Framing.fit.label, command: .fit),
-                    ], selection: $editor.framing)
-                }
-                Divider().padding(.vertical, 1)
-                HStack {
-                    Button("Trim Pauses", action: editor.cutPauses)
-                        .command(.trimPauses, help: "Remove silences longer than the selected duration")
-                        .disabled(editor.duration <= 0 || editor.requestedPauseThreshold != nil)
-                    Spacer()
-                    Picker("Minimum Pause", selection: $editor.minimumPause) {
-                        Text("0.45 s").tag(0.45)
-                        Text("0.65 s").tag(0.65)
-                        Text("1 s").tag(1.0)
-                        Text("1.5 s").tag(1.5)
-                        Text("2 s").tag(2.0)
+            // Scrolls in a low window, so these controls never push the title bar out of it.
+            ScrollView {
+                VStack(spacing: 9) {
+                    HStack {
+                        Text("Size")
+                        Spacer()
+                        sizeButtons
                     }
-                    .labelsHidden()
-                    .fixedSize()
-                    .help("Minimum pause duration")
+                    HStack {
+                        Text("Framing")
+                        Spacer()
+                        CutSegments(title: "Framing", items: [
+                            .init(value: .fill, label: Framing.fill.label, command: .fill),
+                            .init(value: .fit, label: Framing.fit.label, command: .fit),
+                        ], selection: $editor.framing)
+                    }
+                    Divider().padding(.vertical, 1)
+                    HStack {
+                        Button("Trim Pauses", action: editor.cutPauses)
+                            .commandHelp(.trimPauses, "Remove silences longer than the selected duration")
+                            .disabled(!editor.canTrimPauses)
+                        Spacer()
+                        Picker("Minimum Pause", selection: $editor.minimumPause) {
+                            Text("0.45 s").tag(0.45)
+                            Text("0.65 s").tag(0.65)
+                            Text("1 s").tag(1.0)
+                            Text("1.5 s").tag(1.5)
+                            Text("2 s").tag(2.0)
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+                        .help("Minimum pause duration")
+                    }
+                    if editor.podcast != nil { PodcastControls(editor: editor) }
+                    if let message = editor.pauseCutMessage {
+                        Text(message).font(.system(size: 11)).foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
-                if editor.podcast != nil { PodcastControls(editor: editor) }
-                if let message = editor.pauseCutMessage {
-                    Text(message).font(.system(size: 11)).foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
+                .controlSize(.small)
+                .disabled(editor.busy)
+                .padding([.horizontal, .bottom], 1)
             }
-            .controlSize(.small)
-            .disabled(editor.busy)
+            .scrollBounceBehavior(.basedOnSize)
         }
     }
 
@@ -763,6 +880,7 @@ struct EditorView: View {
         return HStack(spacing: 4) {
             ForEach(sizes) { size in
                 let active = editor.size == size
+                let label = size.menuLabel(for: originalSize)
                 Button { editor.size = size } label: {
                     HStack(spacing: 3) {
                         if size == .original {
@@ -787,31 +905,34 @@ struct EditorView: View {
                 }
                 .buttonStyle(.plain)
                 .focusEffectDisabled()
-                .accessibilityLabel(size.menuLabel(for: originalSize))
+                .accessibilityLabel(label)
                 .accessibilityValue(active ? "Selected" : "")
-                .command(CutCommand(size), help: size.menuLabel(for: originalSize))
+                .command(CutCommand(size), help: size.suggestedUse.map { "\(label)\n\($0)" } ?? label)
             }
         }
     }
 
     private var captionControls: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if !editor.captionsApplied || editor.canGenerateCaptions || editor.isFindingCaptions {
-                HStack {
-                    Spacer(minLength: 0)
-                    if editor.isFindingCaptions && !editor.visibleCaptions.isEmpty {
-                        ProgressView().controlSize(.mini)
-                    }
-                    if editor.canGenerateCaptions {
-                        Button("Generate Captions", action: editor.generateCaptions)
-                            .controlSize(.small)
-                    }
-                    if !editor.captionsApplied && (!editor.canGenerateCaptions || editor.canApplyCaptions) {
-                        Button("Apply Captions", action: editor.applyCaptions)
-                            .controlSize(.small)
-                            .disabled(!editor.canApplyCaptions)
-                            .help("Show captions in preview and burn them into the export")
-                    }
+            HStack {
+                Spacer(minLength: 0)
+                if editor.isFindingCaptions && !editor.visibleCaptions.isEmpty {
+                    ProgressView().controlSize(.mini)
+                }
+                if editor.canGenerateCaptions {
+                    Button("Generate Captions", action: editor.generateCaptions)
+                        .controlSize(.small)
+                }
+                if editor.captionsApplied {
+                    Button("Remove Captions", action: editor.removeCaptions)
+                        .controlSize(.small)
+                        .disabled(editor.busy)
+                        .help("Take all captions off the preview and the export. The words stay in the list.")
+                } else if !editor.canGenerateCaptions || editor.canApplyCaptions {
+                    Button("Apply Captions", action: editor.applyCaptions)
+                        .controlSize(.small)
+                        .disabled(!editor.canApplyCaptions)
+                        .help("Show captions in preview and burn them into the export")
                 }
             }
             HStack {
@@ -883,7 +1004,7 @@ struct EditorView: View {
         }
         .padding(.horizontal, 5)
         .frame(minHeight: 24)
-        .background(selected ? Color.accentColor.opacity(0.18) : .clear,
+        .background(selected ? Color.primary.opacity(0.085) : .clear,
                     in: RoundedRectangle(cornerRadius: 4))
     }
 
@@ -947,6 +1068,11 @@ struct EditorView: View {
                 Text(progress.formatted(.percent.precision(.fractionLength(0))))
                     .monospacedDigit()
                     .frame(minWidth: 32, alignment: .trailing)
+                Button(action: editor.cancelExport) { Image(systemName: "xmark") }
+                    .buttonStyle(CutButtonStyle(iconOnly: true))
+                    .focusEffectDisabled()
+                    .accessibilityLabel("Cancel export")
+                    .help("Cancel export")
             } else if !editor.exportedFiles.isEmpty {
                 Button("Show in Finder", action: editor.revealExport).controlSize(.mini)
             }

@@ -70,7 +70,6 @@ enum PresetMusic: Codable {
 
     private func loadSong(_ song: LibrarySong) async throws -> MusicSource {
         do {
-            try await MusicLibrary.ensureLocal(song)
             return try await MusicSource(song: song, preserveForEditing: true)
         } catch {
             throw CutError.message("Could not load \(song.title). \(error.localizedDescription)")

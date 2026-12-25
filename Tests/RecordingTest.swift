@@ -7,6 +7,7 @@ enum RecordingTest {
         try verifyPanelPlacement()
         try verifyAppScenes()
         try await verifyShortcuts()
+        try await verifySystemAudioModes()
         try await verifyAppMovie(scratch: scratch)
         try require(RecordingMode.screen.includesScreen && !RecordingMode.screen.includesWebcam
                     && !RecordingMode.webcam.includesScreen && RecordingMode.webcam.includesWebcam
@@ -50,6 +51,7 @@ enum RecordingTest {
         try await verifyDropsOnUnsplitVideo(scratch: scratch)
         try await verifyRecordingPlayback(scratch: scratch)
         try await verifyProjects(scratch: scratch)
+        try await verifyProjectManagement(scratch: scratch)
 
         let webcam = scratch.appendingPathComponent("recorded-webcam.mov")
         let original = try await SourceVideo(url: webcam)
@@ -321,6 +323,9 @@ enum RecordingTest {
                     "New Project must open an empty editor.")
         editor.open(primary, size: .hd, framing: .fit, autoCaptions: false)
         try await waitForEditor(editor)
+        let listed = try store.list().first
+        try require(listed?.name == "Project Example" && editor.windowTitle == "Project Example.mp4",
+                    "Dự án video thường phải giữ cách đặt tên cũ.")
         editor.seek(to: 1)
         editor.split()
         editor.importRecording(RecordingResult(url: take, size: nil), at: editor.recordingPlacement())
@@ -386,10 +391,131 @@ enum RecordingTest {
             reopened.export([VideoExportJob(size: .hd, url: output, tags: [])]) { continuation.resume(returning: $0) }
         }
         try require(files == [output], "Reopened projects must export successfully.")
+        let exports = try store.load(project.id).exports
+        try require(exports == [output].compactMap(ProjectExport.init) && exports?.count == 1,
+                    "Bản xuất MP4 phải được lưu trong dự án cùng kích thước và ngày sửa đổi.")
         try require(reopened.newProject() && reopened.source == nil, "Starting over must clear the editor.")
         reopened.showProjectBrowser()
         try require(reopened.projects.map(\.id) == [project.id], "New Project must keep the project library.")
         print("PASS  Gapless Track 1 reorder, captions, undo/redo, saved project, independent media, reopening and export")
+    }
+
+    @MainActor
+    private static func verifyProjectManagement(scratch: URL) async throws {
+        let files = FileManager.default
+        let root = scratch.appendingPathComponent("Project Management", isDirectory: true)
+        let recordings = root.appendingPathComponent("Cut Recordings", isDirectory: true)
+        let imports = root.appendingPathComponent("Imports", isDirectory: true)
+        let trash = root.appendingPathComponent("Test Trash", isDirectory: true)
+        for folder in [recordings, imports, trash] {
+            try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        let store = ProjectStore(directory: root.appendingPathComponent("Projects"), recordingsDirectory: recordings) { url in
+            try FileManager.default.moveItem(at: url, to: trash.appendingPathComponent(url.lastPathComponent))
+        }
+        let primary = recordings.appendingPathComponent("Primary.mp4")
+        try files.copyItem(at: scratch.appendingPathComponent("source-tone.mp4"), to: primary)
+        let editor = EditorModel(projectStore: store)
+        editor.open(primary, size: .hd, autoCaptions: false)
+        try await waitForEditor(editor)
+        try require(editor.outputSizes.contains(.landscape), "Video mở từ ngoài phải chọn được cỡ 16:9 cho YouTube.")
+        editor.showProjectBrowser()
+        guard let project = editor.projects.first else { throw CutError.message("Thiếu dự án để kiểm tra.") }
+        let id = project.id
+        let manifest = store.folder(for: id).appendingPathComponent("project.json")
+        var oldJSON = try JSONSerialization.jsonObject(with: Data(contentsOf: manifest)) as! [String: Any]
+        var oldMedia = oldJSON["primary"] as! [String: Any]
+        oldMedia.removeValue(forKey: "recordedInCut")
+        oldJSON["primary"] = oldMedia
+        oldJSON.removeValue(forKey: "customName")
+        oldJSON.removeValue(forKey: "exports")
+        try JSONSerialization.data(withJSONObject: oldJSON).write(to: manifest)
+        let legacy = try store.load(id)
+        try require(legacy.version == 1 && legacy.customName == nil && legacy.exports == nil && legacy.displayName == "Primary",
+                    "Dự án phiên bản 1 không có trường mới phải mở được và giữ tên mặc định.")
+
+        let cover = root.appendingPathComponent("Bia.jpg")
+        let sound = root.appendingPathComponent("Am thanh.m4a")
+        let bytes = Data([1, 2, 3])
+        for file in [cover, sound] { try bytes.write(to: file) }
+        editor.recordProjectExports([cover, sound].compactMap(ProjectExport.init), for: editor.projectID)
+        let marker = store.folder(for: id).appendingPathComponent("extra")
+        try bytes.write(to: marker)
+        editor.minimumPause = 0.82
+        guard let firstCopy = await editor.duplicateProject(id), let secondCopy = await editor.duplicateProject(id) else {
+            throw CutError.message(editor.error ?? "Không sao chép được dự án.")
+        }
+        let copy = try store.load(firstCopy)
+        try require(editor.projects.map(\.name) == ["Primary copy 2", "Primary copy", "Primary"]
+                    && copy.exports == [] && copy.settings.minimumPause == 0.82,
+                    "Bản sao phải đứng đầu, có tên riêng, giữ chỉnh sửa đang chờ và có danh sách xuất rỗng.")
+        let copyMarker = store.folder(for: firstCopy).appendingPathComponent("extra")
+        let copiedBytes = try Data(contentsOf: copyMarker)
+        try Data([9]).write(to: copyMarker)
+        let originalBytes = try Data(contentsOf: marker)
+        try require(copiedBytes == bytes && originalBytes == bytes, "Sửa tệp trong bản sao phải giữ nguyên dự án gốc.")
+
+        let order = editor.projects.map(\.id)
+        let previousDate = try store.load(id).updatedAt
+        editor.renameProject(id, to: "  Tập / Mới: 1  ")
+        let renamed = try store.load(id)
+        try require(renamed.updatedAt == previousDate && editor.projects.map(\.id) == order
+                    && editor.projects.last?.name == "Tập / Mới: 1", "Đổi tên phải giữ ngày sửa và thứ tự thẻ.")
+        editor.minimumPause = 0.91
+        try await Task.sleep(for: .milliseconds(450))
+        let autosaved = try store.load(id)
+        try require(autosaved.customName == "Tập / Mới: 1" && autosaved.settings.minimumPause == 0.91,
+                    "Tự lưu dự án còn trong trình dựng phải giữ tên mới.")
+        editor.openProject(id)
+        try require(editor.windowTitle == "Tập / Mới: 1" && editor.defaultExportName == "Tập Mới 1-Cut",
+                    "Tên riêng phải hiện trên cửa sổ và tên xuất phải bỏ ký tự phân cách đường dẫn.")
+        editor.showProjectBrowser()
+        editor.renameProject(id, to: " \n ")
+        let automatic = try store.load(id)
+        try require(automatic.customName == nil && automatic.displayName == "Primary", "Tên trống phải khôi phục tên mặc định.")
+        print("PASS  Dự án cũ, đổi tên qua tự lưu và bản sao độc lập")
+
+        editor.openProject(id)
+        let take = scratch.appendingPathComponent("inserted-take.mp4")
+        let owned = recordings.appendingPathComponent("Recording.mp4")
+        let mismatched = recordings.appendingPathComponent("Changed recording.mp4")
+        let outside = imports.appendingPathComponent("Imported.mp4")
+        let sameName = recordings.appendingPathComponent(outside.lastPathComponent)
+        for input in [owned, mismatched, outside, sameName] { try files.copyItem(at: take, to: input) }
+        for input in [owned, mismatched, outside] {
+            editor.importRecording(RecordingResult(url: input, size: nil), at: editor.recordingPlacement())
+            try await waitForEditor(editor)
+        }
+        try bytes.write(to: mismatched)
+        try Data([4, 5, 6]).write(to: sound)
+        try files.setAttributes([.modificationDate: Date(timeIntervalSince1970: 100)], ofItemAtPath: sound.path)
+        editor.showProjectBrowser()
+        guard let plan = editor.projectDeletion(id) else { throw CutError.message("Thiếu danh sách tệp chuyển vào Thùng rác.") }
+        // The store shortens /private/var to /var, so both sides are resolved.
+        func paths(_ urls: [URL]) -> [String] { urls.map { $0.resolvingSymlinksInPath().path } }
+        try require(paths(plan.recordings) == paths([owned]) && paths(plan.exports) == paths([cover]),
+                    "Chỉ lấy bản ghi đúng kích thước và tệp xuất còn khớp, bỏ qua bản ghi dùng chung và tệp nhập ngoài.")
+
+        let session = editor.projectID
+        editor.minimumPause = 0.93
+        editor.deleteProject(plan)
+        editor.recordProjectExports([sound].compactMap(ProjectExport.init), for: session)
+        try await Task.sleep(for: .milliseconds(450))
+        try require(editor.error == nil && editor.source == nil && editor.flushProject(force: true)
+                    && !files.fileExists(atPath: store.folder(for: id).path),
+                    "Tự lưu, một tác vụ xuất cũ và lưu khi thoát không được tạo lại dự án đã xóa.")
+        let moved = Set(try files.contentsOfDirectory(atPath: trash.path))
+        try require(moved == Set([id.uuidString, owned.lastPathComponent, cover.lastPathComponent])
+                    && [primary, mismatched, outside, sameName, sound].allSatisfy { files.fileExists(atPath: $0.path) },
+                    "Chỉ chuyển đúng thư mục dự án và các tệp đã xác nhận vào Thùng rác thử nghiệm.")
+        let remaining = try store.list()
+        try require(remaining.map(\.id) == [secondCopy, firstCopy], "Xóa dự án gốc phải giữ cả hai bản sao.")
+        let shared = try store.deletion(for: firstCopy)
+        try require(shared.recordings.isEmpty, "Còn một bản sao khác thì phải giữ bản quay gốc.")
+        editor.deleteProject(shared)
+        let lastCopy = try store.deletion(for: secondCopy)
+        try require(paths(lastCopy.recordings) == paths([primary]), "Bản sao cuối cùng có thể chuyển bản quay gốc vào Thùng rác.")
+        print("PASS  Chọn đúng tệp vào Thùng rác và không tạo lại dự án đã xóa")
     }
 
     @MainActor
@@ -402,6 +528,27 @@ enum RecordingTest {
             try await Task.sleep(for: .milliseconds(20))
         }
         throw CutError.message("The editor import timed out.")
+    }
+
+    @MainActor
+    private static func verifySystemAudioModes() throws {
+        let controller = RecordingController()
+        try require(!controller.systemAudio, "Quay màn hình mặc định không thu tiếng máy.")
+        controller.mode = .app
+        try require(controller.systemAudio, "Quay ứng dụng mặc định thu tiếng máy.")
+        for mode in [RecordingMode.screen, .webcam, .screenWithWebcam] {
+            controller.mode = mode
+            try require(!controller.systemAudio, "Rời chế độ ứng dụng phải khôi phục lựa chọn tắt tiếng máy.")
+            controller.mode = .app
+        }
+        controller.mode = .screen
+        controller.systemAudio = true
+        controller.mode = .app
+        controller.systemAudio = false
+        controller.mode = .screenWithWebcam
+        try require(controller.systemAudio, "Tắt tiếng máy trong chế độ ứng dụng không được đổi lựa chọn quay màn hình.")
+        controller.mode = .app
+        try require(!controller.systemAudio, "Chế độ ứng dụng phải nhớ lựa chọn tiếng máy riêng.")
     }
 
     private static func verifyAppScenes() throws {
@@ -422,8 +569,8 @@ enum RecordingTest {
         try require(scene([chat, call], area) == scene([moved], area)
                     && scene([chat], area)?.area == CGRect(x: 200, y: 0, width: 200, height: 150),
                     "A selected area must stay with its window.")
-        try require(scene([call], area) == scene([call]) && scene([], area) == nil,
-                    "The whole app must be recorded when the window with the selected area closes.")
+        try require(scene([call], area) == nil && scene([], area) == nil,
+                    "Mất cửa sổ đã chọn vùng thì phải yêu cầu chọn lại.")
         func helper(_ id: String, _ name: String, _ path: String?) -> Bool {
             AppWindow.isHelper(identifier: id, name: name, path: path, ofIdentifier: "com.vng.zalo", name: "Zalo",
                                path: "/Applications/Zalo.app")

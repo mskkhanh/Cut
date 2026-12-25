@@ -165,6 +165,36 @@ extension PodcastScene {
     }
 }
 
+/// The pictures that people see before they play an episode.
+struct PodcastCovers: Sendable {
+    let youtube: URL
+    let spotify: URL
+
+    /// Saves both as JPEG with the look of the video, but without the sound bars. An existing file is never replaced.
+    static func save(_ scene: PodcastScene, picture: CGImage?, layout: PodcastLayout, name: String, in folder: URL,
+                     onSave: (URL) -> Void = { _ in }) throws -> Self {
+        func save(_ side: CGSize, _ service: String) throws -> URL {
+            let art = try PodcastArt(size: side, avatar: scene.avatar, background: picture, layout: layout, isCover: true)
+            var file = folder.appendingPathComponent("\(name) - \(service).jpg"), number = 2
+            while FileManager.default.fileExists(atPath: file.path) {
+                file = folder.appendingPathComponent("\(name) - \(service) (\(number)).jpg")
+                number += 1
+            }
+            let data = NSMutableData()
+            guard let output = CGImageDestinationCreateWithData(data, "public.jpeg" as CFString, 1, nil) else {
+                throw CutError.message("Cut could not draw the cover.")
+            }
+            CGImageDestinationAddImage(output, art.base, [kCGImageDestinationLossyCompressionQuality: 0.88] as CFDictionary)
+            guard CGImageDestinationFinalize(output) else { throw CutError.message("Cut could not save the cover.") }
+            try (data as Data).write(to: file, options: .withoutOverwriting)
+            onSave(file)
+            return file
+        }
+        return Self(youtube: try save(CGSize(width: 1280, height: 720), "YouTube"),
+                    spotify: try save(CGSize(width: 3000, height: 3000), "Spotify"))
+    }
+}
+
 struct PodcastPicture: @unchecked Sendable {
     let title: String
     let image: CGImage
@@ -175,25 +205,33 @@ struct PodcastPicture: @unchecked Sendable {
 struct PodcastArt: @unchecked Sendable {
     let size: CGSize
     /// Everything that does not move.
-    private let base: CGImage
+    let base: CGImage
     private let still: CIImage
     private let center: CGPoint
     private let radius: CGFloat
-    private let ink: Bool
     /// The square that holds the avatar and its longest bars.
     private let area: CGRect
     private static let space = CGColorSpace(name: CGColorSpace.sRGB)!
     private static let format = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+    static var templateFolder = Bundle.main.resourceURL?.appendingPathComponent("Podcast", isDirectory: true)
+    private static let templatePhotos: NSCache<NSURL, CGImage> = {
+        let cache = NSCache<NSURL, CGImage>()
+        cache.countLimit = 12
+        cache.totalCostLimit = 96 * 1024 * 1024
+        return cache
+    }()
 
     /// The middle and the bottom of captions.
-    let captionPlace: CGPoint
+    let captionArea: CGRect
 
-    init(size: CGSize, avatar: CGImage?, background: CGImage?, layout: PodcastLayout = PodcastLayout()) throws {
+    /// A cover has no bars, so its avatar takes some of their room.
+    init(size: CGSize, avatar: CGImage?, background: CGImage?, layout: PodcastLayout = PodcastLayout(),
+         isCover: Bool = false, sentence: SentenceLayout? = nil) throws {
         self.size = size
-        radius = layout.radius(in: size)
-        ink = layout.usesInk(over: background)
-        captionPlace = layout.captionPlace(in: size)
-        let spot = layout.avatarArea(in: size)
+        let sentence = isCover ? nil : sentence
+        radius = layout.radius(in: size, sentence: sentence) * (isCover ? 1.2 : 1)
+        captionArea = sentence?.band ?? layout.captionArea(in: size)
+        let spot = layout.avatarArea(in: size, sentence: sentence)
         area = CGRect(x: spot.minX, y: size.height - spot.maxY, width: spot.width, height: spot.height)
         center = CGPoint(x: area.midX, y: area.midY)
         guard let canvas = Self.canvas(size) else { throw CutError.message("Cut could not draw the podcast picture.") }
@@ -208,10 +246,17 @@ struct PodcastArt: @unchecked Sendable {
                                    locations: [0, 0.55, 1], count: 3)!
             canvas.drawRadialGradient(shade, startCenter: center, startRadius: 0, endCenter: center,
                                       endRadius: radius * 2.36, options: [])
-        } else {
-            layout.drawBackground(in: canvas, size: size)
+        } else if let name = layout.template.photoName,
+                  let file = Self.templateFile(name, wide: size.width >= size.height), let photo = Self.templatePhoto(file) {
+            canvas.draw(photo, in: Self.filling(bounds, with: photo, keepBottom: true))
         }
-        layout.drawText(in: canvas, size: size, picture: background)
+        if let sentence {
+            // The running words stay readable on a bright part of the picture. In a tall one they are above it.
+            let dark = size.height >= size.width * 1.5 ? 0.2 : 0.62
+            let shade = CGGradient(colorSpace: Self.space, colorComponents: [0, 0, 0, dark, 0, 0, 0, dark, 0, 0, 0, 0], locations: [0, 0.6, 1], count: 3)!
+            canvas.drawLinearGradient(shade, start: .zero, end: CGPoint(x: 0, y: sentence.band.maxY * 1.12), options: [])
+        }
+        layout.drawText(in: canvas, size: size, picture: background, sentence: sentence)
         let circle = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
         canvas.saveGState()
         canvas.addEllipse(in: circle)
@@ -222,7 +267,7 @@ struct PodcastArt: @unchecked Sendable {
         canvas.restoreGState()
         guard let image = canvas.makeImage() else { throw CutError.message("Cut could not draw the podcast picture.") }
         base = image
-        still = CIImage(cgImage: image)
+        still = CIImage(cgImage: base)
     }
 
     func image(bars: ArraySlice<Float>) -> CGImage? {
@@ -239,6 +284,7 @@ struct PodcastArt: @unchecked Sendable {
 
     /// One video frame. Only the small square with the bars is drawn again.
     func frame(bars: ArraySlice<Float>) -> CIImage? {
+        guard !bars.isEmpty else { return still }
         guard let canvas = Self.canvas(area.size) else { return nil }
         canvas.translateBy(x: -area.minX, y: -area.minY)
         draw(bars, in: canvas)
@@ -249,6 +295,7 @@ struct PodcastArt: @unchecked Sendable {
 
     /// Low pitches are at the bottom and rise on both sides to the high ones at the top.
     private func draw(_ bars: ArraySlice<Float>, in canvas: CGContext) {
+        guard !bars.isEmpty else { return }
         let step = CGFloat.pi / CGFloat(bars.count)
         let inner = radius * 1.12
         for (index, level) in bars.enumerated() {
@@ -261,7 +308,7 @@ struct PodcastArt: @unchecked Sendable {
         }
         canvas.setLineCap(.round)
         canvas.setLineWidth(inner * step * 0.5)
-        canvas.setStrokeColor(CGColor(gray: ink ? 0.11 : 1, alpha: 0.94))
+        canvas.setStrokeColor(CGColor(gray: 1, alpha: 0.94))
         canvas.strokePath()
     }
 
@@ -270,10 +317,24 @@ struct PodcastArt: @unchecked Sendable {
                   space: space, bitmapInfo: format)
     }
 
-    private static func filling(_ area: CGRect, with image: CGImage) -> CGRect {
+    private static func filling(_ area: CGRect, with image: CGImage, keepBottom: Bool = false) -> CGRect {
         let scale = max(area.width / CGFloat(image.width), area.height / CGFloat(image.height))
         let size = CGSize(width: CGFloat(image.width) * scale, height: CGFloat(image.height) * scale)
-        return CGRect(x: area.midX - size.width / 2, y: area.midY - size.height / 2, width: size.width, height: size.height)
+        return CGRect(x: area.midX - size.width / 2, y: keepBottom ? area.minY : area.midY - size.height / 2,
+                      width: size.width, height: size.height)
+    }
+
+    private static func templateFile(_ name: String, wide: Bool) -> URL? {
+        let shape = wide ? "wide" : "tall"
+        return templateFolder?.appendingPathComponent("\(name)-\(shape).jpg")
+    }
+
+    private static func templatePhoto(_ file: URL) -> CGImage? {
+        let key = file as NSURL
+        if let photo = templatePhotos.object(forKey: key) { return photo }
+        guard let photo = load(file) else { return nil }
+        templatePhotos.setObject(photo, forKey: key, cost: photo.bytesPerRow * photo.height)
+        return photo
     }
 
     static func load(_ file: URL) -> CGImage? {
@@ -318,6 +379,7 @@ struct PodcastDraft {
         let video = folder.appendingPathComponent(audio.deletingPathExtension().lastPathComponent + ".mp4")
         do {
             try await PodcastVideo.write(audio: audio, size: size.dimensions, to: video, progress: progress)
+            try Task.checkCancellation()
         } catch {
             try? FileManager.default.removeItem(at: folder)
             throw error
