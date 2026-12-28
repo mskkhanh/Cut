@@ -115,6 +115,7 @@ enum SelfTest {
         print("PASS  Video không có rãnh tiếng, giữ đúng chiều xoay trong metadata")
         try await verifyFilters(source: silent, timeline: unchanged, scratch: scratch)
         try await verifyBatchExport(source: silent, timeline: unchanged, scratch: scratch)
+        try await verifyMeetingExport(scratch: scratch)
 
         if inputs.count == 6 { try await verifySample(inputs[4], export: inputs[5], resources: resources) }
     }
@@ -747,6 +748,37 @@ enum SelfTest {
         let unchanged = try Data(contentsOf: existing)
         try require(unchanged == previous, "Existing export should remain untouched.")
         print("PASS  Multiple MP4 sizes keep their chosen names and Finder tags without overwriting")
+    }
+
+    private static func verifyMeetingExport(scratch: URL) async throws {
+        let source = try await SourceVideo(url: scratch.appendingPathComponent("zoom.mp4"))
+        let speech = [Span(start: 0.4, end: 2), Span(start: 3.5, end: 5), Span(start: 6.5, end: 7.6)]
+        let timeline = CutTimeline(source: source.bounds, speech: speech, minimumPause: 0.65)
+        let folder = scratch.appendingPathComponent("meeting", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let file = folder.appendingPathComponent("meeting.mp4")
+        let edit = try VideoEdit(source: source, timeline: timeline, captions: [], size: .landscape, framing: .fill)
+        try await edit.export(to: file) { _ in }
+        let saved = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        try require(saved == ["meeting.mp4"], "Xuất xong còn để lại tệp thừa: \(saved).")
+        let made = try await SourceVideo(url: file)
+        try require(timeline.cutCount == 2 && abs(made.frameRate - 25) < 0.2 && made.size == OutputSize.landscape.dimensions
+                    && abs(made.bounds.duration - timeline.duration) < 0.08
+                    && abs((made.audioRange?.duration.seconds ?? 0) - timeline.duration) < 0.08,
+                    "Video 25 hình mỗi giây cần giữ nhịp hình và đủ tiếng: \(made.frameRate), \(made.bounds.duration), dự kiến \(timeline.duration).")
+        let captioned = try VideoEdit(source: source, timeline: timeline, captions: [Caption(text: "chữ", span: Span(start: 0.5, end: 1))],
+                                      size: .landscape, framing: .fill)
+        try require(captioned.video.frameDuration == CMTime(value: 1, timescale: 30), "Phụ đề từng chữ cần 30 hình mỗi giây.")
+
+        try FileManager.default.removeItem(at: file)
+        let export = Task { try await edit.export(to: file) { _ in } }
+        try await Task.sleep(for: .milliseconds(150))
+        export.cancel()
+        let stopped = await export.result
+        guard case .failure = stopped else { throw CutError.message("Lệnh hủy xuất không có tác dụng.") }
+        let left = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        try require(left.isEmpty, "Hủy xuất còn để lại tệp: \(left).")
+        print("PASS  Video họp 25 hình mỗi giây giữ nhịp hình, tiếng khớp, hủy giữa chừng không để lại tệp")
     }
 
     private static func verifyCaptionPixels(_ burned: URL, source: SourceVideo, timeline: CutTimeline,

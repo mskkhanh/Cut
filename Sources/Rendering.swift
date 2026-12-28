@@ -177,11 +177,21 @@ struct VideoEdit {
 
         let result = AVMutableVideoComposition()
         result.renderSize = renderSize
-        result.frameDuration = CMTime(value: 1, timescale: 30)
+        result.frameDuration = CMTime(value: 1, timescale: Self.frameRate(
+            of: clips.map(\.1), keepsFilmRate: podcast == nil && words.isEmpty))
         result.customVideoCompositorClass = WordCompositor.self
         result.instructions = instructions
         asset = edit.copy() as! AVComposition
         video = result.copy() as! AVVideoComposition
+    }
+
+    /// Zoom records 25 frames per second. Making 30 of them repeats frames and takes longer to export.
+    /// Word captions and podcast waves are timed for 30.
+    private static func frameRate(of media: [SourceVideo], keepsFilmRate: Bool) -> CMTimeScale {
+        guard keepsFilmRate, let first = media.first?.frameRate,
+              let rate = [24, 25].first(where: { abs(first - $0) < 0.1 }),
+              media.allSatisfy({ abs($0.frameRate - rate) < 0.1 }) else { return 30 }
+        return CMTimeScale(rate)
     }
 
     private static func pad(_ track: AVMutableCompositionTrack, to position: CMTime) {
@@ -216,30 +226,23 @@ struct VideoEdit {
 
     func export(to output: URL, replaceExisting: Bool = true,
                 progress: @escaping @Sendable (Double) async -> Void) async throws {
-        guard let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetHighestQuality),
-              exporter.supportedFileTypes.contains(.mp4) else {
-            throw CutError.message("Could not start MP4 export.")
-        }
-        exporter.videoComposition = video
-        exporter.audioMix = audioMix
-        exporter.shouldOptimizeForNetworkUse = true
+        // Without this, macOS slows Cut down while another app is in front.
+        let activity = ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "Exporting video")
+        defer { ProcessInfo.processInfo.endActivity(activity) }
         // Stage in the destination directory so a completed file can replace the chosen
         // output atomically. A failed export leaves any previous file intact.
-        let staged = output.deletingLastPathComponent()
-            .appendingPathComponent(".cut-\(UUID().uuidString).mp4")
-        defer { try? FileManager.default.removeItem(at: staged) }
-        let monitor = Task {
-            for await state in exporter.states(updateInterval: 0.3) {
-                if case .exporting(let status) = state { await progress(status.fractionCompleted) }
-            }
+        // The writer leaves a work file next to its output, so it gets a folder of its own.
+        let work = output.deletingLastPathComponent().appendingPathComponent(".cut-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: work) }
+        let staged = work.appendingPathComponent("video.mp4")
+        let (fractions, report) = AsyncStream.makeStream(of: Double.self, bufferingPolicy: .bufferingNewest(1))
+        let monitor = Task { for await fraction in fractions { await progress(fraction) } }
+        defer {
+            report.finish()
+            monitor.cancel()
         }
-        defer { monitor.cancel() }
-        try await withTaskCancellationHandler {
-            try Task.checkCancellation()
-            try await exporter.export(to: staged, as: .mp4)
-        } onCancel: {
-            exporter.cancelExport()
-        }
+        try await VideoWriter(edit: self, output: staged).run { report.yield($0) }
         try Task.checkCancellation()
         let error = staged.withUnsafeFileSystemRepresentation { oldPath in
             output.withUnsafeFileSystemRepresentation { newPath -> Int32 in
@@ -320,6 +323,7 @@ final class WordCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
     private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
     private let labels = NSCache<NSString, CIImage>()
     private let sentencePictures = SentencePictureCache()
+    private let finishing = DispatchQueue(label: "local.khanh.cut.frames", qos: .userInitiated)
 
     override init() {
         super.init()
@@ -371,8 +375,17 @@ final class WordCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
             ))
             frame = centered.composited(over: frame)
         }
-        context.render(frame, to: target, bounds: bounds, colorSpace: colorSpace)
-        request.finish(withComposedVideoFrame: target)
+        let destination = CIRenderDestination(pixelBuffer: target)
+        destination.colorSpace = colorSpace
+        do {
+            let task = try context.startTask(toRender: frame, from: bounds, to: destination, at: .zero)
+            finishing.async {
+                do {
+                    try task.waitUntilCompleted()
+                    request.finish(withComposedVideoFrame: target)
+                } catch { request.finish(with: error) }
+            }
+        } catch { request.finish(with: error) }
     }
 
     private func picture(for instruction: VideoInstruction, in request: AVAsynchronousVideoCompositionRequest,

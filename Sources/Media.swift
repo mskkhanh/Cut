@@ -10,6 +10,7 @@ struct SourceVideo: @unchecked Sendable {
     let bounds: Span
     let size: CGSize
     let transform: CGAffineTransform
+    let frameRate: Float
 
     var originalOutputDimensions: CGSize {
         let oriented = CGRect(origin: .zero, size: size).applying(transform).standardized.size
@@ -26,7 +27,8 @@ struct SourceVideo: @unchecked Sendable {
         async let videoRange = video.load(.timeRange)
         async let transform = video.load(.preferredTransform)
         async let naturalSize = video.load(.naturalSize)
-        let (range, orientation, size) = try await (videoRange, transform, naturalSize)
+        async let nominalRate = video.load(.nominalFrameRate)
+        let (range, orientation, size, rate) = try await (videoRange, transform, naturalSize, nominalRate)
         guard range.duration.seconds.isFinite, range.duration.seconds > 0,
               range.start.seconds.isFinite, size.width > 0, size.height > 0 else {
             throw CutError.message("Cut could not read the video size or duration.")
@@ -41,6 +43,7 @@ struct SourceVideo: @unchecked Sendable {
         bounds = Span(start: range.start.seconds, end: range.end.seconds)
         self.size = size
         self.transform = orientation
+        frameRate = rate
     }
 
     func makeWave(at output: URL) throws {
