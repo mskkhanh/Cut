@@ -20,6 +20,9 @@ enum Analyzer {
             return Analysis(speech: [], captions: [], proofreader: proofreader)
         }
 
+        // A long video takes many minutes. The Mac must not fall asleep before it is done.
+        let activity = ProcessInfo.processInfo.beginActivity(options: .idleSystemSleepDisabled, reason: "Finding captions")
+        defer { ProcessInfo.processInfo.endActivity(activity) }
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Cut-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: folder) }

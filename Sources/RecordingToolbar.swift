@@ -422,6 +422,15 @@ final class RecordingController: NSObject, ObservableObject {
         }
     }
 
+    /// Closes the file of a running recording. It stays in Cut Recordings.
+    func saveBeforeQuitting() async {
+        completed = nil
+        while isBusy, !Task.isCancelled {
+            stop()
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
     private func receive(_ event: RecordingEvent, id: UUID) {
         guard let capture, capture.id == id else { return }
         switch event {

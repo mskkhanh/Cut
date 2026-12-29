@@ -1673,6 +1673,15 @@ final class EditorModel: ObservableObject {
 
     func cancelExport() { exportTask?.cancel() }
 
+    var hasBackgroundWork: Bool { exportTask != nil || captionTask != nil || recordingCaptionTask != nil }
+
+    /// Ends the export and the speech recognition, and waits until their temporary files are gone.
+    func stopBackgroundWork() async {
+        let tasks = [exportTask, captionTask, recordingCaptionTask].compactMap { $0 }
+        tasks.forEach { $0.cancel() }
+        for task in tasks { await task.value }
+    }
+
     func recordProjectExports(_ exports: [ProjectExport], for project: UUID) {
         guard projectID == project, let managedProject, !exports.isEmpty else { return }
         let paths = Set(exports.map(\.url))

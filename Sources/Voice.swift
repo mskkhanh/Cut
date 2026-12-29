@@ -105,7 +105,7 @@ struct VoiceStore: Sendable {
     }
 
     /// Reads the text into a new file and returns it.
-    func read(_ text: String, with voice: ClonedVoice, format: VoiceFormat,
+    func read(_ text: String, with voice: ClonedVoice, format: VoiceFormat, pace: VoicePace,
               progress: @escaping @Sendable (Double) -> Void) async throws -> URL {
         let files = FileManager.default
         try files.createDirectory(at: output, withIntermediateDirectories: true)
@@ -117,7 +117,7 @@ struct VoiceStore: Sendable {
         }
         try text.write(to: script, atomically: true, encoding: .utf8)
         let whisper = try Self.whisperFiles()
-        try await run("speak", [voice.sample.path, voice.words.path, script.path, staged.path,
+        try await run("speak", [voice.sample.path, voice.words.path, script.path, staged.path, pace.rawValue,
                                 whisper.cli.path, whisper.model.path], progress: progress)
         let name = Self.title(of: text)
         var result = output.appendingPathComponent(name).appendingPathExtension(format.rawValue)
@@ -212,6 +212,13 @@ struct VoiceStore: Sendable {
 
 enum VoiceFormat: String, CaseIterable {
     case mp3, wav
+}
+
+/// A podcast is read a little slower, with longer pauses.
+enum VoicePace: String, CaseIterable {
+    case podcast, normal
+
+    var title: String { self == .podcast ? "Podcast Pace" : "Normal Pace" }
 }
 
 enum VoiceTextSize {

@@ -136,6 +136,15 @@ enum SelfTest {
         blank.text = ""
         try require(split.captionPositions([blank])[blank.id] == crossing.span.start,
                     "Dòng phụ đề vẫn hiện khi người dùng tạm xóa chữ để gõ lại.")
+        let mixed = (0..<400).map { index in
+            let start = Double(index * 37 % 400) / 100
+            return Caption(text: "từ", span: Span(start: start, end: start + (index % 50 == 0 ? 1.5 : 0.02)))
+        }
+        for clip in split.kept {
+            let found = CaptionIndex(mixed).words(in: clip).filter { $0.span.intersection(clip) != nil }.map(\.id)
+            try require(Set(found) == Set(mixed.filter { $0.span.intersection(clip) != nil }.map(\.id)) && !found.isEmpty,
+                        "Tìm nhanh phải thấy đủ mọi từ trong clip, kể cả từ dài chồng lên từ ngắn.")
+        }
         changes.deletions = [split.kept[1]]
         let cut = initial.applying(changes)
         let after = Caption(text: "sau", span: Span(start: 2.2, end: 2.5))

@@ -106,13 +106,13 @@ final class VoiceStudio: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     /// Reads the text at once when it has no stuck or misspelled words. Otherwise it shows them first.
-    func check(_ text: String, format: VoiceFormat) {
+    func check(_ text: String, format: VoiceFormat, pace: VoicePace) {
         guard work == nil, voice != nil else { return }
         let checker = NSSpellChecker.shared
         show(proofreader?.problems(in: text) { word in
             checker.checkSpelling(of: word, startingAt: 0, language: "en", wrap: false, inSpellDocumentWithTag: 0, wordCount: nil).length == 0
         } ?? [])
-        if review.isEmpty { read(text, format: format) }
+        if review.isEmpty { read(text, format: format, pace: pace) }
     }
 
     func show(_ problems: [TextProblem]) {
@@ -124,11 +124,11 @@ final class VoiceStudio: NSObject, ObservableObject, AVAudioPlayerDelegate {
         if !review.isEmpty { show([]) }
     }
 
-    func read(_ text: String, format: VoiceFormat) {
+    func read(_ text: String, format: VoiceFormat, pace: VoicePace) {
         guard let voice else { return }
         stopPlaying()
         perform(.reading) { [store, report] in
-            let file = try await store.read(text, with: voice, format: format, progress: report)
+            let file = try await store.read(text, with: voice, format: format, pace: pace, progress: report)
             if self.windowIsOpen, !Task.isCancelled { self.play(file) }
         }
     }
@@ -298,6 +298,7 @@ struct VoiceView: View {
     let podcast: PodcastStudio
     @AppStorage("voiceText") private var text = ""
     @AppStorage("voiceFormat") private var format = VoiceFormat.mp3
+    @AppStorage("voicePace") private var pace = VoicePace.podcast
     @AppStorage(VoiceTextSize.key) private var savedTextSize = VoiceTextSize.standard
     @AppStorage("voiceFilesWidth") private var savedFilesWidth = 280.0
     @GestureState private var filesDrag: CGFloat = 0
@@ -519,7 +520,7 @@ struct VoiceView: View {
             } else if studio.work == .reading {
                 activity(studio.progress > 0 ? "Reading…" : "Loading voice…")
             } else {
-                Button { studio.check(text, format: format) } label: {
+                Button { studio.check(text, format: format, pace: pace) } label: {
                     Label("Create Audio", systemImage: "waveform")
                 }
                 .buttonStyle(CutButtonStyle())
@@ -555,6 +556,13 @@ struct VoiceView: View {
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Text Size")
             .accessibilityValue("\(textSize) points")
+            Picker("Pace", selection: $pace) {
+                ForEach(VoicePace.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
+            .labelsHidden()
+            .fixedSize()
+            .help("Podcast reads a little slower, with longer pauses")
+            .disabled(studio.work != nil)
             Picker("Format", selection: $format) {
                 ForEach(VoiceFormat.allCases, id: \.self) { Text($0.rawValue.uppercased()).tag($0) }
             }
@@ -625,7 +633,7 @@ struct VoiceView: View {
                     let fixed = VietnameseProofreader.fix(text, with: studio.changes)
                     studio.endReview()
                     text = fixed
-                    studio.read(fixed, format: format)
+                    studio.read(fixed, format: format, pace: pace)
                 } label: {
                     Label(studio.changes.contains { $0.key != $0.value } ? "Fix and Create Audio" : "Create Audio", systemImage: "waveform")
                 }

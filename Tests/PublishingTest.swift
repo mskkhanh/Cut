@@ -109,6 +109,10 @@ enum PublishingTest {
                                status: .init(privacyStatus: .unlisted, selfDeclaredMadeForKids: false))
         try check(post.snippet.issue == nil && post.snippet.tags == ["lập kế hoạch", "PlanCub"],
                   "YouTube tags preserve spaces, Unicode and order while deduplicating.")
+        // YouTube counts bytes: "ế" takes three.
+        let full = YouTubePost.Snippet(title: "Video", description: String(repeating: "ế", count: 1_666), tagInput: "")
+        let over = YouTubePost.Snippet(title: "Video", description: String(repeating: "ế", count: 1_667), tagInput: "")
+        try check(full.issue == nil && over.issue?.contains("5001 of") == true, "YouTube's description limit is in bytes.")
         let tooManyTags = (0..<6).map { String(repeating: "a", count: 83) + String($0) }.joined(separator: ", ")
         let invalid = YouTubePost.Snippet(title: "Video", description: "", tagInput: tooManyTags)
         try check(invalid.issue != nil, "YouTube tag limit must be enforced across multiple keywords.")

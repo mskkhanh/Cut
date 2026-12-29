@@ -42,12 +42,12 @@ enum VoiceTest {
         setenv("CUT_VOICE_SEED", "3", 1)
         let text = "Hôm nay trời đẹp. Tôi đang lập kế hoạch. ✅🖊️"
         let reading = Arrivals()
-        let mp3 = try await store.read(text, with: voice, format: .mp3) { reading.add($0) }
+        let mp3 = try await store.read(text, with: voice, format: .mp3, pace: .podcast) { reading.add($0) }
         let progress = reading.all.map(\.value)
         try require(progress.first == 0 && progress.last == 1
                     && zip(progress, progress.dropFirst()).allSatisfy { $0 <= $1 }, "Tiến độ phải tăng đến 100%.")
         let numbers = "Giá là 499.000đ, bắt đầu lúc 8 giờ ngày 24/12."
-        let wav = try await store.read(numbers, with: voice, format: .wav) { _ in }
+        let wav = try await store.read(numbers, with: voice, format: .wav, pace: .normal) { _ in }
         try require(mp3.lastPathComponent == text + ".mp3", mp3.lastPathComponent)
         try require(Set(store.readings()) == [mp3, wav], "Danh sách phải có cả hai tệp.")
         let mp3Stats = try audioStats(mp3)
@@ -64,7 +64,7 @@ enum VoiceTest {
         print("PASS  Bỏ emoji khi đọc, đọc đúng giá và ngày, kiểm tra bitrate và mức âm")
 
         let long = Task {
-            try await store.read(String(repeating: text + "\n\n", count: 30), with: voice, format: .wav) { _ in }
+            try await store.read(String(repeating: text + "\n\n", count: 30), with: voice, format: .wav, pace: .normal) { _ in }
         }
         try await Task.sleep(for: .seconds(2))
         let start = Date.now

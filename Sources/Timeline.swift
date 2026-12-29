@@ -47,6 +47,33 @@ struct Caption: Codable, Identifiable, Sendable {
     }
 }
 
+/// Finds the words inside a clip without looking at every word of a long recording.
+struct CaptionIndex {
+    private let captions: [Caption]
+    /// The latest end among each word and the ones before it.
+    private let ends: [Double]
+
+    init(_ captions: [Caption]) {
+        self.captions = captions.sorted { $0.span.start < $1.span.start }
+        var latest = -Double.infinity
+        ends = self.captions.map { caption in
+            latest = max(latest, caption.span.end)
+            return latest
+        }
+    }
+
+    static func byRecording(_ captions: [Caption]) -> [UUID?: Self] {
+        Dictionary(grouping: captions, by: \.recordingID).mapValues(Self.init)
+    }
+
+    /// In order of their start. A short word next to a longer one may end before the span.
+    func words(in span: Span) -> ArraySlice<Caption> {
+        let first = TimelineLookup.lowerBound(ends.count) { ends[$0] <= span.start }
+        let last = TimelineLookup.lowerBound(captions.count) { captions[$0].span.start < span.end }
+        return captions[first..<max(first, last)]
+    }
+}
+
 struct VideoSegment: Codable, Hashable, Sendable {
     var source: Span
     var recordingID: UUID?
@@ -314,10 +341,10 @@ struct CutTimeline: Sendable {
 
     func deletionSpans(for selection: Set<UUID>, in captions: [Caption], recordingID: UUID? = nil) -> [Span] {
         var result: [Span] = []
-        let words = captions.filter { $0.recordingID == recordingID }
+        let words = CaptionIndex(captions.filter { $0.recordingID == recordingID })
         for clip in continuousClips where clip.recordingID == recordingID {
             var current: Span?
-            for caption in words {
+            for caption in words.words(in: clip.source) {
                 guard let overlap = clip.source.intersection(caption.span), overlap.duration >= 0.009 else { continue }
                 if selection.contains(caption.id) {
                     current = Span(start: current?.start ?? overlap.start, end: max(current?.end ?? overlap.end, overlap.end))
@@ -333,9 +360,9 @@ struct CutTimeline: Sendable {
 
     func captionPositions(_ captions: [Caption]) -> [UUID: Double] {
         var positions: [UUID: Double] = [:]
-        let words = Dictionary(grouping: captions, by: \.recordingID)
+        let words = CaptionIndex.byRecording(captions)
         for clip in continuousClips {
-            for caption in words[clip.recordingID, default: []] where positions[caption.id] == nil {
+            for caption in words[clip.recordingID]?.words(in: clip.source) ?? [] where positions[caption.id] == nil {
                 if let overlap = clip.source.intersection(caption.span), overlap.duration >= 0.009 {
                     positions[caption.id] = clip.start + overlap.start - clip.source.start
                 }
@@ -346,9 +373,9 @@ struct CutTimeline: Sendable {
 
     func remap(_ captions: [Caption]) -> [Caption] {
         var mapped: [Caption] = []
-        let grouped = Dictionary(grouping: captions, by: \.recordingID)
+        let grouped = CaptionIndex.byRecording(captions)
         for clip in continuousClips {
-            for original in grouped[clip.recordingID, default: []] {
+            for original in grouped[clip.recordingID]?.words(in: clip.source) ?? [] {
                 guard let overlap = original.span.intersection(clip.source), overlap.duration >= 0.009 else { continue }
                 let words = original.text.split(whereSeparator: \.isWhitespace)
                 guard !words.isEmpty else { continue }
@@ -640,7 +667,7 @@ func removedPausesMessage(_ seconds: Double) -> String {
 }
 
 enum TimelineLookup {
-    private static func lowerBound(_ count: Int, where precedes: (Int) -> Bool) -> Int {
+    static func lowerBound(_ count: Int, where precedes: (Int) -> Bool) -> Int {
         var lower = 0, upper = count
         while lower < upper {
             let middle = (lower + upper) / 2

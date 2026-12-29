@@ -114,7 +114,7 @@ struct VideoEdit {
             audio = nil
         }
         let words = sentenceLayout == nil ? timeline.captionsAt30FPS(captions) : []
-        let spoken = sentenceLayout == nil ? [:] : Dictionary(grouping: captions.sorted { $0.span.start < $1.span.start }, by: \.recordingID)
+        let spoken = sentenceLayout == nil ? [:] : CaptionIndex.byRecording(captions)
         var videoTracks: [UUID?: AVMutableCompositionTrack] = [:]
         var instructions: [VideoInstruction] = []
         var destination = CMTime.zero
@@ -144,7 +144,7 @@ struct VideoEdit {
                 range: CMTimeRange(start: destination, duration: range.duration),
                 trackID: track.trackID, transform: media.transform, captions: words,
                 framing: framing, captionStyle: captionStyle, filter: filter,
-                sentenceLayout: sentenceLayout, sentences: sentenceLayout?.sentences(spoken[clip.recordingID] ?? [], in: clip) ?? [],
+                sentenceLayout: sentenceLayout, sentences: sentenceLayout?.sentences(spoken[clip.recordingID]?.words(in: clip.source) ?? [], in: clip) ?? [],
                 podcast: clip.recordingID == nil ? art.flatMap { art in
                     podcast.map { .init(art: art, wave: $0.wave, start: clip.source.start) }
                 } : nil

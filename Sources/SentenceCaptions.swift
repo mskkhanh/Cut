@@ -54,7 +54,7 @@ struct SentenceLayout {
     }
 
     /// The start of each spoken word owns it, even if its end crosses a cut.
-    func sentences(_ captions: [Caption], in clip: TimelineClip) -> [CaptionSentence] {
+    func sentences(_ captions: some Sequence<Caption>, in clip: TimelineClip) -> [CaptionSentence] {
         var words: [CaptionSentence.Word] = []
         let offset = clip.start - clip.source.start
         for caption in captions where caption.recordingID == clip.recordingID

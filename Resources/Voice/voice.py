@@ -2,7 +2,8 @@
 when available, then joined, matched to the sample's brightness, and levelled.
 
     voice.py sample <engine> <recording.wav> <sample.wav>
-    voice.py speak <engine> <sample.wav> <words.txt> <text.txt> <output.mp3|wav> [<whisper-cli> <model>]
+    voice.py speak <engine> <sample.wav> <words.txt> <text.txt> <output.mp3|wav>
+                    [normal|podcast [<whisper-cli> <model>]]
 
 `words.txt` holds what is said in the sample. Prints "PROGRESS <done> <total>" while
 working. Nothing here uses the network.
@@ -35,6 +36,7 @@ PATCH_SECONDS = 0.16  # The model writes sound in pieces of this length.
 SPOKEN = 14.0  # Characters per second at a normal pace.
 BLOCK = RATE * 10
 CEILING = -1.5
+CALM_WORDS, CALM_PAUSES = 0.06, 0.35  # Extra time in a podcast, as shares of the words and the pauses.
 K_WEIGHT = np.array([
     [1.53512486, -2.69169619, 1.19839281, 1, -1.69065929, 0.73248077],
     [1, -2, 1, 1, -1.99004745, 0.99007225],
@@ -213,6 +215,12 @@ def trim(audio):
     audio[:fade_in] *= fade(fade_in)
     audio[-fade_out:] *= fade(fade_out)[::-1]
     return audio, first - start, tail
+
+
+def cut_off(audio):
+    """The reading stopped in the middle of its last sound, so the end of the word is missing."""
+    level, _ = loudness(audio, RATE)
+    return len(level) > 0 and float(np.max(level[-3:])) > np.max(level) * 0.06
 
 
 def fade(length):
@@ -410,110 +418,319 @@ def room_tone(audio, gaps, rng):
         section += np.clip(tone, -ceiling - section, ceiling - section)
 
 
+def slow_down(audio):
+    """Makes a reading calmer without changing the voice. Parts of 3 to 20 ms, such as one swing
+    of the voice, are heard twice where they match what follows. The rest stays sample by sample."""
+    ratio, step = 4, RATE // 100
+    rate, count = RATE // ratio, len(audio) // step
+    small = signal.resample_poly(audio, 1, ratio)
+    level = np.sqrt(mean_square(audio[: count * step].reshape(count, step)))
+    # Sounds such as "t" and "k" also close the mouth, but for less than 0.1 s.
+    pause = level < max(1e-4, np.percentile(level, 95) * 0.03) if count else level > 0
+    pause = ndimage.binary_opening(pause, np.ones(10))
+    extra = np.cumsum(np.where(pause, CALM_PAUSES, CALM_WORDS)) * step
+    size, shortest, longest, reach = rate // 100, rate // 400, rate // 50, rate * 3 // 20
+    ramp = fade(size * ratio)
+    parts, copied, added, place = [], 0, 0, longest + 1
+    while True:
+        # Wait until 10 ms are due, then take the best match in the next 0.15 s.
+        place = max(place, int(np.searchsorted(extra, added + RATE // 100)) * step // ratio)
+        if place + reach + size > len(small):
+            break
+        matches = []
+        for here in range(place, place + reach, rate // 500):
+            past = np.lib.stride_tricks.sliding_window_view(small[here - longest : here - shortest + size], size)
+            difference = ((past - small[here : here + size]) ** 2).sum(axis=1)
+            nearest = int(difference.argmin())
+            matches.append((difference[nearest], here, longest - nearest))
+        _, here, back = min(matches)
+        start, length = here * ratio, size * ratio
+        now = audio[start : start + length]
+        back = min(range((back - 1) * ratio, (back + 1) * ratio + 1),
+                   key=lambda b: ((audio[start - b : start - b + length] - now) ** 2).sum())
+        again = audio[start - back : start - back + length]
+        parts += [audio[copied:start], now + (again - now) * ramp]
+        copied, added, place = start - back + length, added + back, here + size + rate // 50
+    return np.concatenate(parts + [audio[copied:]])
+
+
+class Reading:
+    """One piece while it is being read, with its own random numbers and place in the text."""
+
+    def __init__(self, mx, index, text, seed, attempt=0, best=None):
+        self.index, self.text, self.seed, self.attempt, self.best = index, text, seed, attempt, best
+        self.random = mx.random.key(seed + attempt)
+        self.expected = len(text) / SPOKEN
+        self.limit = int((self.expected * 2 + 3) / PATCH_SECONDS)
+        self.sound, self.steps = [], 0
+
+
 class Reader:
+    """Reads several pieces side by side, which keeps the graphics chip busy.
+
+    Every piece is computed as if it were alone: the same model, steps and random numbers.
+    """
+
     def __init__(self, engine, sample, words):
         import mlx.core as mx
+        from mlx.utils import tree_map
         from mlx_audio.tts.utils import load
 
         self.mx = mx
         mx.set_cache_limit(256 << 20)
-        self.model = load(str(Path(engine) / "model"))
-        self.sample, self.words = sample, words
-        self.on_patch = lambda: None
+        model = self.model = load(str(Path(engine) / "model"))
+        self.words = words
+        # The weights come as bfloat16. As float16 they hold the same values, and the sums stay
+        # several times closer to full precision and run faster.
+        model.update(tree_map(lambda x: x.astype(mx.float16) if x.dtype == mx.bfloat16 else x, model.parameters()))
+        self.estimate = mx.compile(model.feat_decoder.estimator)
+        self.sound = mx.compile(model.audio_vae.decode)
+        time_left = mx.linspace(1, 0, STEPS + 1)
+        self.schedule = (time_left + (mx.cos(np.pi / 2 * time_left) - 1 + time_left)).astype(mx.float16)
+        # The original looks these up on every step, and waits for the graphics chip each time.
+        self.turns = model.base_lm.rope(mx.arange(4096))
+        for part, length in ((model.feat_decoder.estimator.decoder, 2 + 1 + 2 * model.patch_size),
+                             (model.feat_encoder.encoder, 1 + model.patch_size)):
+            fixed = part.rope(mx.arange(length))
+            mx.eval(fixed)
+            part.rope = lambda _, fixed=fixed: fixed
 
-        # The sample is the same for every piece of text, so it is encoded once. It holds
-        # a whole number of patches, so the padding side makes no difference.
-        encode_wav, encoded = self.model._encode_wav, []
+        voice = self.encode(sample)
+        self.voice = model.enc_to_lm_proj(model.feat_encoder(voice[None].astype(mx.float16)))
+        self.last_patches = voice[-3:]
+        mx.eval(self.voice, self.last_patches)
+        mx.clear_cache()
+        self.opening = None
 
-        def encode_once(audio, **options):
-            if not encoded:
-                encoded.append(encode_wav(audio, **options))
-            return encoded[0]
+    def encode(self, sample, hop=640):
+        """The audio model only looks back, by fewer than 16 frames. Working in short windows
+        gives the same sound with about 2 GB less memory."""
+        mx, model = self.mx, self.model
+        encode = model.audio_vae.encode
 
-        # The audio model only looks back, by fewer than 16 frames. Working in short windows
-        # gives the same sound with about 2 GB less memory.
-        audio_model = self.model.audio_vae
-        encode, decode = audio_model.encode, audio_model.decode
-
-        def windows(length, size, context=16):
-            for start in range(0, length, size):
-                yield max(0, start - context), start, min(start + size, length)
-
-        def encode_in_windows(wav, rate, hop=640):
+        def encode_in_windows(wav, rate):
             parts = []
             for first, start, end in windows(wav.shape[-1] // hop, 32):
-                part = encode(wav[..., first * hop : end * hop], rate)[:, start - first :]
-                mx.eval(part)
-                parts.append(part)
+                parts.append(encode(wav[..., first * hop : end * hop], rate)[:, start - first :])
+                mx.eval(parts[-1])
                 mx.clear_cache()
             return mx.concatenate(parts, axis=1)
 
-        def decode_in_windows(latent, hop=1920):
-            parts = []
-            for first, start, end in windows(latent.shape[1], 16):
-                part = decode(latent[:, first:end]).flatten()[(start - first) * hop : (end - first) * hop]
-                parts.append(np.array(part.astype(mx.float32)))
-                mx.clear_cache()
-            return mx.array(np.concatenate(parts))
+        model.audio_vae.encode = encode_in_windows
+        try:
+            return model._encode_wav(sample)
+        finally:
+            model.audio_vae.encode = encode
 
-        draw = self.model.feat_decoder.sample
+    def decode(self, latent, hop=1920):
+        mx, parts = self.mx, []
+        for first, start, end in windows(latent.shape[1], 24):
+            part = self.sound(latent[:, first:end]).flatten()[(start - first) * hop : (end - first) * hop]
+            parts.append(np.array(part.astype(mx.float32)))
+            mx.clear_cache()
+        return np.concatenate(parts)
 
-        def draw_and_report(*arguments, **options):
-            self.on_patch()
-            return draw(*arguments, **options)
+    def layers(self, part, hidden, turns, mask, cache):
+        """Runs one language model. `cache` holds what each layer remembers of the text so far."""
+        cos, sin = turns if part.rope is not None else (None, None)
+        remembered = []
+        for layer, past in zip(part.layers, cache or [None] * len(part.layers)):
+            hidden, now = layer(hidden, cos, sin, mask=mask, cache=past)
+            remembered.append(now)
+        return part.norm(hidden), remembered
 
-        self.model._encode_wav = encode_once
-        audio_model.encode = encode_in_windows
-        audio_model.decode = decode_in_windows
-        self.model.feat_decoder.sample = draw_and_report
+    def continue_text(self, embedded, is_sound, start, memory):
+        """Reads the next part of the prompt, after `start` earlier places."""
+        mx, model = self.mx, self.model
+        length = embedded.shape[1]
+        mask = mx.arange(start + length)[None] <= mx.arange(start, start + length)[:, None]
+        turns = [t[None, start : start + length] for t in self.turns]
+        hidden, base = self.layers(model.base_lm, embedded, turns, mask, memory and memory[0])
+        hidden = mx.where(is_sound, model.fsq_layer(hidden), hidden)
+        joined = mx.concatenate([hidden, mx.where(is_sound, embedded, 0)], axis=-1)
+        rest, residual = self.layers(model.residual_lm, model.fusion_concat_proj(joined), None, mask,
+                                     memory and memory[1])
+        mx.eval(hidden, rest, base, residual)
+        return hidden[:, -1], rest[:, -1], (base, residual)
 
-    def read(self, text, seed):
-        """Reads one piece. A reading that runs on or stops early is made again."""
-        expected = len(text) / SPOKEN
-        limit = int((expected * 2 + 3) / PATCH_SECONDS)
-        best = None
-        for attempt in range(3):
-            self.mx.random.seed(seed + attempt)
-            result = next(self.model.generate(
-                " " + text, ref_audio=self.sample, prompt_audio=self.sample, prompt_text=self.words,
-                inference_timesteps=STEPS, max_tokens=limit))
-            audio = np.array(result.audio.astype(self.mx.float32)).reshape(-1)
-            ran_on = len(audio) / RATE > (limit - 1) * PATCH_SECONDS
-            take = trim(reduce_noise(audio))  # The reading copies the room noise of the sample.
-            length = len(take[0]) / RATE
-            if not ran_on and length > expected * 0.45:
-                return take
-            if best is None or abs(length - expected) < abs(len(best[0]) / RATE - expected):
-                best = take
-        return best
+    def prepare(self, text):
+        """The prompt is the sample, its words and `text`, then the sample again. Its opening is
+        the same for every piece, so it is read once."""
+        mx, model = self.mx, self.model
+        lm = model.args.lm_config
+        scale = lm.scale_emb if lm.use_mup else 1.0
+
+        def written(tokens):
+            return model.base_lm.embed_tokens(mx.array([tokens], dtype=mx.int32)) * scale
+
+        def marks(*lengths):
+            """Which places hold sound. Text and sound take turns."""
+            return mx.array(sum(([turn % 2 == 1] * length for turn, length in enumerate(lengths)), []))[None, :, None]
+
+        tokens = model._tokenize(self.words + " " + text) + [model.audio_start_token]
+        patches = self.voice.shape[1]
+        if self.opening is None:
+            shared = model._tokenize(self.words)[:-2]
+            opening = mx.concatenate([written([model.ref_audio_start_token]), self.voice,
+                                      written([model.ref_audio_end_token] + shared)], axis=1)
+            *_, memory = self.continue_text(opening, marks(1, patches, 1 + len(shared)), 0, None)
+            self.opening = shared, opening.shape[1], memory
+        shared, start, memory = self.opening
+        if tokens[: len(shared)] != shared:
+            raise SystemExit("The engine could not read this text.")
+        rest = mx.concatenate([written(tokens[len(shared) :]), self.voice], axis=1)
+        hidden, residual, memory = self.continue_text(
+            rest, marks(len(tokens) - len(shared), patches), start, memory)
+        return hidden, residual, memory, start + rest.shape[1]
+
+    def draw(self, noise, mu, cond):
+        """The model's own solver, with the compiled network."""
+        solver = self.model.feat_decoder
+        network, solver.estimator = solver.estimator, self.estimate
+        try:
+            return solver.solve_euler(noise, self.schedule, mu, cond, cfg_value=2.0)
+        finally:
+            solver.estimator = network
+
+    def read(self, pieces, on_patch, together=8):
+        """Yields (index, take) as pieces finish. A reading that runs on or stops early is made again."""
+        mx, model = self.mx, self.model
+        waiting = [Reading(mx, index, text, seed) for index, (text, seed) in enumerate(pieces)][::-1]
+        active, state = [], None
+        while waiting or active:
+            while waiting and len(active) < together:
+                reading = waiting.pop()
+                hidden, residual, memory, place = self.prepare(reading.text)
+                reading.place = place
+                state = self.add(state, (hidden, residual, self.last_patches[-1:], memory))
+                active.append(reading)
+            state, sound, stopped = self.step(active, state)
+            for row, reading in enumerate(active):
+                reading.sound.append(sound[row : row + 1])
+                reading.steps += 1
+                reading.place += 1
+                on_patch(reading.index)
+            ended = [stopped[row] and r.steps > 3 or r.steps == r.limit for row, r in enumerate(active)]
+            if not any(ended):
+                continue
+            finished = [r for r, end in zip(active, ended) if end]
+            active = [r for r, end in zip(active, ended) if not end]
+            state = self.keep(state, [row for row, end in enumerate(ended) if not end], active)
+            for reading in finished:
+                take = self.finish(reading)
+                if take is None:
+                    waiting.append(Reading(mx, reading.index, reading.text, reading.seed,
+                                           reading.attempt + 1, reading.best))
+                else:
+                    yield reading.index, take
+
+    def add(self, state, new):
+        """Adds a row. Shorter memories start with places that `step` hides."""
+        if state is None:
+            return new
+        mx = self.mx
+        hidden, residual, last, memory = (*state[:3], new[3])
+        have, need = state[3][0][0][0].shape[1], memory[0][0][0].shape[1]
+        size = max(have, need)
+
+        def lengthen(kept):
+            missing = size - kept.shape[1]
+            return kept if missing == 0 else mx.pad(kept, ((0, 0), (missing, 0), (0, 0), (0, 0)))
+
+        joined = tuple([tuple(mx.concatenate([lengthen(a), lengthen(b)]) for a, b in zip(old, row))
+                        for old, row in zip(olds, rows)] for olds, rows in zip(state[3], memory))
+        mx.eval(joined)
+        return (mx.concatenate([hidden, new[0]]), mx.concatenate([residual, new[1]]),
+                mx.concatenate([last, new[2]]), joined)
+
+    def keep(self, state, rows, active):
+        if not rows:
+            return None
+        mx = self.mx
+        size = max(reading.place for reading in active)
+        rows = mx.array(rows)
+        memory = tuple([tuple(kept[rows][:, -size:] for kept in layer) for layer in part] for part in state[3])
+        kept = (state[0][rows], state[1][rows], state[2][rows], memory)
+        mx.eval(kept)
+        return kept
+
+    def step(self, active, state):
+        """Draws the next 0.16 s of every piece."""
+        import mlx.nn as nn
+
+        mx, model = self.mx, self.model
+        hidden, residual, last, (base, rest) = state
+        noise = []
+        for reading in active:
+            reading.random, now = mx.random.split(reading.random)
+            noise.append(mx.random.normal((1, model.feat_dim, model.patch_size), key=now))
+        mu = mx.concatenate([model.lm_to_dit_proj(hidden), model.res_to_dit_proj(residual)], axis=-1)
+        sound = self.draw(mx.concatenate(noise).astype(mu.dtype), mu, last.transpose(0, 2, 1)).transpose(0, 2, 1)
+        stopped = mx.argmax(model.stop_head(nn.silu(model.stop_proj(hidden))), axis=-1)
+
+        heard = model.enc_to_lm_proj(model.feat_encoder(sound[:, None].astype(mx.float16)))
+        places = mx.array([reading.place for reading in active])
+        size = base[0][0].shape[1] + 1
+        mask = None
+        if any(reading.place + 1 < size for reading in active):
+            mask = (mx.arange(size)[None] >= size - 1 - places[:, None])[:, None, None]
+        out, base = self.layers(model.base_lm, heard, [t[places][:, None] for t in self.turns], mask, base)
+        hidden = model.fsq_layer(out[:, -1])
+        joined = model.fusion_concat_proj(mx.concatenate([hidden[:, None], heard], axis=-1))
+        out, rest = self.layers(model.residual_lm, joined, None, mask, rest)
+        state = hidden, out[:, -1], sound, (base, rest)
+        mx.eval(state, stopped)
+        return state, sound, stopped.tolist()
+
+    def finish(self, reading):
+        """Returns the finished take, or None when the piece should be read again."""
+        mx = self.mx
+        latent = mx.concatenate([self.last_patches[None].reshape(1, -1, self.model.feat_dim)]
+                                + reading.sound, axis=1)
+        audio = self.decode(latent)[round(3 * PATCH_SECONDS * RATE) :]
+        ran_on = len(audio) / RATE > (reading.limit - 1) * PATCH_SECONDS
+        take = trim(reduce_noise(audio))  # The reading copies the room noise of the sample.
+        length = len(take[0]) / RATE
+        complete, cut = not ran_on and length > reading.expected * 0.45, cut_off(audio)
+        if complete and not cut:
+            return take
+        # Of three faulty readings, one that only lost the end of its last sound is the best.
+        fault = (not complete, abs(length - reading.expected))
+        if reading.best is None or fault < reading.best[0]:
+            reading.best = fault, take
+        return reading.best[1] if reading.attempt == 2 else None
+
+
+def windows(length, size, context=16):
+    for start in range(0, length, size):
+        yield max(0, start - context), start, min(start + size, length)
 
 
 def read_takes(engine, sample, words, jobs, report):
     reader = Reader(engine, sample, words)
     total = sum(len(piece) for piece, _, _ in jobs)
-    takes, done = [], 0
+    takes, patches = [None] * len(jobs), [0] * len(jobs)
+
+    def share(index):
+        size = len(jobs[index][0])
+        return size if takes[index] else min(0.98 * size, patches[index] * PATCH_SECONDS * SPOKEN)
+
+    def patch(index):
+        patches[index] += 1
+        report(sum(map(share, range(len(jobs)))) / total)
+
     try:
-        for piece, seed, file in jobs:
-            patches = 0
-
-            def patch():
-                nonlocal patches
-                patches += 1
-                share = min(0.98, patches * PATCH_SECONDS * SPOKEN / len(piece))
-                report((done + share * len(piece)) / total)
-
-            reader.on_patch = patch
-            audio, head, tail = reader.read(piece, seed)
+        for index, (audio, head, tail) in reader.read([(piece, seed) for piece, seed, _ in jobs], patch):
+            file = jobs[index][2]
             sf.write(file, normalize_level(audio), RATE, subtype="FLOAT")
-            takes.append(Take(file, len(audio), head, tail))
-            done += len(piece)
-            report(done / total)
+            takes[index] = Take(file, len(audio), head, tail)
     finally:
-        # The decoder callbacks retain the model. Collect the cycle before Whisper starts.
+        # Collect the model before Whisper starts.
         mx = reader.mx
         del reader
         gc.collect()
         mx.clear_cache()
+    report(1)
     return takes
 
 
@@ -648,7 +865,7 @@ def checked_takes(engine, sample, words, pieces, folder, seed, vi, cli, model, p
     return takes
 
 
-def speak(engine, sample, words, text, output, cli=None, model=None):
+def speak(engine, sample, words, text, output, pace="normal", cli=None, model=None):
     text = Path(text).read_text(encoding="utf-8")
     pieces = split(text)
     if not pieces:
@@ -680,6 +897,8 @@ def speak(engine, sample, words, text, output, cli=None, model=None):
         master_level(audio)
         if gaps:
             room_tone(audio, gaps, rng)
+        if pace == "podcast":
+            audio = slow_down(audio)
         options = {"bitrate_mode": "CONSTANT", "compression_level": 0.6} if Path(output).suffix.lower() == ".mp3" else {}
         sf.write(output, audio, RATE, **options)
         progress(1)

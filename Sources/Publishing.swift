@@ -101,9 +101,12 @@ struct YouTubePost: Encodable {
             if title.isEmpty || title.count > 100 || title.contains("<") || title.contains(">") {
                 return "Use a title of 1–100 characters without angle brackets."
             }
-            if description.count > 5_000 || description.contains("<") || description.contains(">") {
-                return "Use up to 5,000 characters in the description and remove angle brackets."
+            if description.contains("<") || description.contains(">") {
+                return "Remove angle brackets from the description."
             }
+            // YouTube counts bytes, and Vietnamese letters with marks take two or three.
+            let size = description.utf8.count
+            if size > 5_000 { return "Shorten the description. It takes \(size) of 5,000 bytes. Letters with marks take 2 or 3." }
             if tags.contains(where: { tag in
                 let scalars = tag.unicodeScalars
                 return tag.count > 100 || (scalars.count == 1 && (scalars.first?.value ?? .max) <= 0xff)
@@ -153,7 +156,8 @@ private struct PublishingHTTP {
     static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 90
-        configuration.timeoutIntervalForResource = 3600
+        // A long video on a slow connection takes hours. The limit above still ends a stalled upload.
+        configuration.timeoutIntervalForResource = 24 * 3600
         return URLSession(configuration: configuration)
     }()
 
@@ -369,6 +373,9 @@ struct YouTubeAPI {
     func upload(file: URL, post: YouTubePost, connection: PublishAccount<YouTubeLogin>,
                 progress: @escaping @Sendable (Double) -> Void) async throws -> Video {
         if let issue = post.snippet.issue { throw PublishingError(issue) }
+        // The Mac must not fall asleep during a long upload.
+        let activity = ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "Uploading to YouTube")
+        defer { ProcessInfo.processInfo.endActivity(activity) }
         let bytes = try PublishingHTTP.fileSize(file)
         let token = try await refresh(connection.credential)
         let channel = try await account(token.access_token)

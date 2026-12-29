@@ -46,6 +46,7 @@ struct CutApp: App {
             .onAppear {
                 delegate.editor = editor
                 delegate.voice = voice
+                delegate.recorder = recorder
             }
             .task { editor.reloadProjects() }
             .alert("Cut", isPresented: Binding(get: { editor.error != nil }, set: { if !$0 { editor.error = nil } })) {
@@ -338,11 +339,23 @@ struct CutApp: App {
 private final class CutAppDelegate: NSObject, NSApplicationDelegate {
     weak var editor: EditorModel?
     weak var voice: VoiceStudio?
+    weak var recorder: RecordingController?
     private var quitting = false
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if quitting { return .terminateLater }
         quitting = true
+        if editor?.exportProgress != nil {
+            let alert = NSAlert()
+            alert.messageText = "Cut is still exporting."
+            alert.informativeText = "Quitting stops the export."
+            alert.addButton(withTitle: "Keep Exporting")
+            alert.addButton(withTitle: "Quit")
+            guard alert.runModal() == .alertSecondButtonReturn else {
+                quitting = false
+                return .terminateCancel
+            }
+        }
         if let editor, !editor.flushProject(force: !editor.showsProjects) {
             let alert = NSAlert()
             alert.alertStyle = .warning
@@ -356,14 +369,20 @@ private final class CutAppDelegate: NSObject, NSApplicationDelegate {
                 return .terminateCancel
             }
         }
-        guard let voice, voice.work != nil else { return .terminateNow }
-        voice.cancel()
+        let recording = recorder?.isBusy == true
+        guard recording || voice?.work != nil || editor?.hasBackgroundWork == true else { return .terminateNow }
+        voice?.cancel()
+        // Saving a recording can take a while. The rest only cleans up.
+        let limit = Task {
+            try? await Task.sleep(for: .seconds(recording ? 120 : 5))
+            if !Task.isCancelled { sender.reply(toApplicationShouldTerminate: true) }
+        }
         Task {
-            let clock = ContinuousClock()
-            let deadline = clock.now + .seconds(3)
-            while voice.work != nil, clock.now < deadline {
-                try? await Task.sleep(for: .milliseconds(50))
-            }
+            if recording { await recorder?.saveBeforeQuitting() }
+            await editor?.stopBackgroundWork()
+            while voice?.work != nil { try? await Task.sleep(for: .milliseconds(50)) }
+            guard !limit.isCancelled else { return }
+            limit.cancel()
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
